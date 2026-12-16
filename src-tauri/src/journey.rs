@@ -2,6 +2,8 @@ use chrono::{NaiveDate, NaiveTime};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::train_provider::{FreshnessStatus, TrainScheduleInfo};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TravelClass {
     #[serde(rename = "1A")]
@@ -118,6 +120,8 @@ pub struct Journey {
     pub boarding_date: Option<String>,
     #[serde(default)]
     pub origin_date_confirmed: bool,
+    #[serde(default)]
+    pub route_confirmed: bool,
     pub travel_class: TravelClass,
     #[serde(default)]
     pub passengers: Vec<Passenger>,
@@ -146,6 +150,24 @@ pub enum JourneyError {
     SameStations,
     #[error("Boarding station cannot be the destination station.")]
     InvalidBoardingStation,
+    #[error("Boarding station '{station}' is not on train {train_number}'s route.")]
+    BoardingNotOnRoute {
+        station: String,
+        train_number: String,
+    },
+    #[error("Destination station '{station}' is not on train {train_number}'s route.")]
+    DestinationNotOnRoute {
+        station: String,
+        train_number: String,
+    },
+    #[error("Boarding station '{boarding}' (stop {boarding_seq}) must occur before destination '{destination}' (stop {dest_seq}) on train {train_number}.")]
+    BoardingAfterDestination {
+        boarding: String,
+        boarding_seq: u32,
+        destination: String,
+        dest_seq: u32,
+        train_number: String,
+    },
     #[error("Journey date must be a valid YYYY-MM-DD date.")]
     InvalidJourneyDate,
     #[error("Originating departure date must be a valid YYYY-MM-DD date.")]
@@ -258,6 +280,126 @@ pub fn validate_journey(journey: &Journey) -> Result<(), JourneyError> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RouteValidationStatus {
+    ProviderVerified,
+    OfflineReference,
+    StaleCached,
+    Unverified,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteValidationReport {
+    pub status: RouteValidationStatus,
+    pub origin_station: String,
+    pub effective_boarding_station: String,
+    pub destination_station: String,
+    pub boarding_day_offset: u8,
+    pub freshness: FreshnessStatus,
+    pub manual_confirmation_required: bool,
+    pub note: String,
+}
+
+/// Validates a journey against a train's ordered route stops:
+/// - Boarding station (explicit `boarding_station` or `from`) must appear on the route.
+/// - Destination (`to`) must appear on the route.
+/// - Boarding stop sequence must strictly precede destination stop sequence.
+/// - Distinguishes the train's `origin_station` from the passenger's boarding station.
+pub fn validate_journey_against_route(
+    journey: &Journey,
+    schedule: &TrainScheduleInfo,
+) -> Result<RouteValidationReport, JourneyError> {
+    validate_journey(journey)?;
+
+    let effective_boarding = journey
+        .boarding_station
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| journey.from.trim())
+        .to_uppercase();
+    let destination = journey.to.trim().to_uppercase();
+
+    let boarding_stop = schedule
+        .route
+        .iter()
+        .find(|s| s.station_code.eq_ignore_ascii_case(&effective_boarding))
+        .ok_or_else(|| JourneyError::BoardingNotOnRoute {
+            station: effective_boarding.clone(),
+            train_number: schedule.train_number.clone(),
+        })?;
+
+    let dest_stop = schedule
+        .route
+        .iter()
+        .find(|s| s.station_code.eq_ignore_ascii_case(&destination))
+        .ok_or_else(|| JourneyError::DestinationNotOnRoute {
+            station: destination.clone(),
+            train_number: schedule.train_number.clone(),
+        })?;
+
+    if boarding_stop.sequence >= dest_stop.sequence {
+        return Err(JourneyError::BoardingAfterDestination {
+            boarding: effective_boarding,
+            boarding_seq: boarding_stop.sequence,
+            destination,
+            dest_seq: dest_stop.sequence,
+            train_number: schedule.train_number.clone(),
+        });
+    }
+
+    let status = if schedule.is_live && schedule.freshness == FreshnessStatus::Fresh {
+        RouteValidationStatus::ProviderVerified
+    } else if schedule.freshness == FreshnessStatus::Stale {
+        RouteValidationStatus::StaleCached
+    } else if schedule.freshness == FreshnessStatus::OfflineReference {
+        RouteValidationStatus::OfflineReference
+    } else {
+        RouteValidationStatus::Unverified
+    };
+
+    let manual_confirmation_required = status != RouteValidationStatus::ProviderVerified;
+    let status_prefix = match status {
+        RouteValidationStatus::ProviderVerified => "Route verified by live provider",
+        RouteValidationStatus::OfflineReference => {
+            "Route matches illustrative offline reference (non-live; manual confirmation required)"
+        }
+        RouteValidationStatus::StaleCached => {
+            "Route matches stale cached data (manual confirmation required)"
+        }
+        RouteValidationStatus::Unverified => "Route unverified (manual confirmation required)",
+    };
+
+    let note = if effective_boarding != schedule.origin_station {
+        format!(
+            "{status_prefix}: train originates at {} and passenger boards at {} (stop {}, day +{}). Tatkal opening remains based on {}'s departure date.",
+            schedule.origin_station,
+            effective_boarding,
+            boarding_stop.sequence,
+            boarding_stop.day_offset,
+            schedule.origin_station
+        )
+    } else {
+        format!(
+            "{status_prefix}: {} (stop {}) -> {} (stop {}).",
+            effective_boarding, boarding_stop.sequence, destination, dest_stop.sequence
+        )
+    };
+
+    Ok(RouteValidationReport {
+        status,
+        origin_station: schedule.origin_station.clone(),
+        effective_boarding_station: effective_boarding,
+        destination_station: destination,
+        boarding_day_offset: boarding_stop.day_offset,
+        freshness: schedule.freshness,
+        manual_confirmation_required,
+        note,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,6 +418,7 @@ mod tests {
             boarding_station: None,
             boarding_date: None,
             origin_date_confirmed: true,
+            route_confirmed: true,
             travel_class: TravelClass::ThirdAc,
             passengers: vec![Passenger {
                 id: "p-1".to_string(),
@@ -393,5 +536,63 @@ mod tests {
         let mut j3 = sample_journey();
         j3.train_number = "123".to_string();
         assert_eq!(validate_journey(&j3), Err(JourneyError::InvalidTrainNumber));
+    }
+
+    #[test]
+    fn validates_route_sequence_and_rejects_invalid_boarding_or_destination() {
+        use crate::train_provider::{ReferenceFixtureProvider, TrainDataProvider};
+
+        let provider = ReferenceFixtureProvider;
+        let route = provider
+            .lookup_train("12301")
+            .expect("lookup")
+            .expect("12301 exists");
+
+        // Valid intermediate boarding: PRYJ (stop 5) -> NDLS (stop 7)
+        let mut valid = sample_journey();
+        valid.from = "HWH".to_string();
+        valid.boarding_station = Some("PRYJ".to_string());
+        valid.to = "NDLS".to_string();
+        let report = validate_journey_against_route(&valid, &route).expect("valid route");
+        assert_eq!(report.status, RouteValidationStatus::OfflineReference);
+        assert!(report.manual_confirmation_required);
+        assert_eq!(report.origin_station, "HWH");
+        assert_eq!(report.effective_boarding_station, "PRYJ");
+        assert_eq!(report.boarding_day_offset, 1);
+
+        // Stale route never masquerades as fresh or provider-verified
+        let mut stale_route = route.clone();
+        stale_route.freshness = FreshnessStatus::Stale;
+        let stale_report =
+            validate_journey_against_route(&valid, &stale_route).expect("stale route");
+        assert_eq!(stale_report.status, RouteValidationStatus::StaleCached);
+        assert_eq!(stale_report.freshness, FreshnessStatus::Stale);
+        assert!(stale_report.manual_confirmation_required);
+
+        // Boarding station not on route
+        let mut bad_boarding = sample_journey();
+        bad_boarding.boarding_station = Some("KOTA".to_string());
+        assert!(matches!(
+            validate_journey_against_route(&bad_boarding, &route),
+            Err(JourneyError::BoardingNotOnRoute { .. })
+        ));
+
+        // Destination not on route
+        let mut bad_dest = sample_journey();
+        bad_dest.to = "PUNE".to_string();
+        assert!(matches!(
+            validate_journey_against_route(&bad_dest, &route),
+            Err(JourneyError::DestinationNotOnRoute { .. })
+        ));
+
+        // Boarding after destination (CNB stop 6 -> DHN stop 2)
+        let mut reversed = sample_journey();
+        reversed.from = "HWH".to_string();
+        reversed.boarding_station = Some("CNB".to_string());
+        reversed.to = "DHN".to_string();
+        assert!(matches!(
+            validate_journey_against_route(&reversed, &route),
+            Err(JourneyError::BoardingAfterDestination { .. })
+        ));
     }
 }

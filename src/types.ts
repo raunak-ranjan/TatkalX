@@ -21,6 +21,7 @@ export type Journey = {
   boardingStation?: string | null;
   boardingDate?: string | null;
   originDateConfirmed: boolean;
+  routeConfirmed: boolean;
   travelClass: TravelClass;
   passengers: Passenger[];
   automaticMode: boolean;
@@ -69,6 +70,80 @@ export type ActivityEntry = {
   level: ActivityLevel;
   action: string;
   message: string;
+};
+
+export type StationRecord = {
+  code: string;
+  name: string;
+  city: string;
+  state: string;
+  source: string;
+  datasetVersion: string;
+  verified: boolean;
+};
+
+export type DatasetProvenance = {
+  source: string;
+  license: string;
+  version: string;
+};
+
+export type StationSearchResponse = {
+  query: string;
+  results: StationRecord[];
+  provenance: DatasetProvenance;
+};
+
+export type FreshnessStatus = "fresh" | "stale" | "offlineReference" | "unverified";
+
+export type RouteStop = {
+  sequence: number;
+  stationCode: string;
+  stationName: string;
+  arrivalTime?: string | null;
+  departureTime?: string | null;
+  dayOffset: number;
+};
+
+export type TrainScheduleInfo = {
+  trainNumber: string;
+  trainName: string;
+  originStation: string;
+  destinationStation: string;
+  route: RouteStop[];
+  operatingDays?: string[] | null;
+  originDepartureTime?: string | null;
+  source: string;
+  retrievedAtIst: string;
+  freshness: FreshnessStatus;
+  isLive: boolean;
+};
+
+export type TrainLookupResponse = {
+  trainNumber: string;
+  schedule?: TrainScheduleInfo | null;
+  providerId: string;
+  providerName: string;
+  isLive: boolean;
+  manualFallbackRequired: boolean;
+  notice: string;
+};
+
+export type RouteValidationStatus =
+  | "providerVerified"
+  | "offlineReference"
+  | "staleCached"
+  | "unverified";
+
+export type RouteValidationReport = {
+  status: RouteValidationStatus;
+  originStation: string;
+  effectiveBoardingStation: string;
+  destinationStation: string;
+  boardingDayOffset: number;
+  freshness: FreshnessStatus;
+  manualConfirmationRequired: boolean;
+  note: string;
 };
 
 export type AutomationSnapshot = {

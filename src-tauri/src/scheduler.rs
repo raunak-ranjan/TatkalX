@@ -801,6 +801,7 @@ mod tests {
             boarding_station: None,
             boarding_date: None,
             origin_date_confirmed: true,
+            route_confirmed: true,
             travel_class: TravelClass::ThirdAc,
             passengers: vec![Passenger {
                 id: "p1".to_string(),

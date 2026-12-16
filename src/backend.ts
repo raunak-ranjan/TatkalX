@@ -1,7 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { loadJourneys as loadLegacyJourneys, saveJourneys as saveLegacyJourneys } from "./storage";
-import type { AutomationSnapshot, Journey, ScheduleJob } from "./types";
+import type {
+  AutomationSnapshot,
+  Journey,
+  RouteValidationReport,
+  ScheduleJob,
+  StationSearchResponse,
+  TrainLookupResponse,
+} from "./types";
 
 export const OFFICIAL_IRCTC_URL = "https://www.irctc.co.in/nget/train-search";
 
@@ -23,6 +30,7 @@ export function normalizeJourney(raw: Partial<Journey> & Pick<Journey, "id" | "t
     boardingStation: raw.boardingStation ?? null,
     boardingDate: raw.boardingDate ?? null,
     originDateConfirmed: raw.originDateConfirmed ?? false,
+    routeConfirmed: raw.routeConfirmed ?? false,
     travelClass: raw.travelClass,
     passengers: raw.passengers ?? [],
     automaticMode: raw.automaticMode ?? false,
@@ -201,4 +209,52 @@ export async function subscribeAutomationEvents(onUpdate: () => void): Promise<U
   return listen("tatkalx:automation-updated", () => {
     onUpdate();
   });
+}
+
+export async function searchStationsNative(query: string): Promise<StationSearchResponse> {
+  if (!isTauriRuntime()) {
+    return {
+      query,
+      results: [],
+      provenance: {
+        source: "Web preview (offline reference station list available in Tauri desktop)",
+        license: "Unverified internal reference data",
+        version: "2026.1-ref",
+      },
+    };
+  }
+  return invoke<StationSearchResponse>("search_stations", { query });
+}
+
+export async function lookupTrainNative(trainNumber: string): Promise<TrainLookupResponse> {
+  if (!isTauriRuntime()) {
+    return {
+      trainNumber,
+      schedule: null,
+      providerId: "web-preview",
+      providerName: "Web Preview (Manual Entry)",
+      isLive: false,
+      manualFallbackRequired: true,
+      notice: "Train lookup requires the Tauri desktop backend. Enter route details manually.",
+    };
+  }
+  return invoke<TrainLookupResponse>("lookup_train", { trainNumber });
+}
+
+export async function validateJourneyRouteNative(
+  journey: Journey
+): Promise<RouteValidationReport> {
+  if (!isTauriRuntime()) {
+    return {
+      status: "unverified",
+      originStation: journey.from,
+      effectiveBoardingStation: journey.boardingStation || journey.from,
+      destinationStation: journey.to,
+      boardingDayOffset: 0,
+      freshness: "unverified",
+      manualConfirmationRequired: true,
+      note: "Web preview mode: confirm route and originating departure date manually.",
+    };
+  }
+  return invoke<RouteValidationReport>("validate_journey_route", { journey });
 }

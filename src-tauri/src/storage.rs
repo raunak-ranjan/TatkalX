@@ -8,6 +8,8 @@ use crate::activity_log::{ActivityEntry, ActivityLevel};
 use crate::journey::{validate_journey, Journey, JourneyError, Passenger, TravelClass};
 use crate::schedule::{CalculationPrecision, ScheduleJob, ScheduleStatus};
 use crate::secure_store::{protect_string, unprotect_string, SecureStoreError};
+use crate::stations::{load_embedded_stations, search_in_memory, StationRecord};
+use crate::train_provider::TrainScheduleInfo;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -51,12 +53,22 @@ impl Storage {
     }
 
     fn migrate(&self) -> Result<(), StorageError> {
-        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let mut conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
         conn.execute_batch(
             "
             PRAGMA foreign_keys = ON;
             PRAGMA journal_mode = WAL;
+            ",
+        )?;
 
+        let current_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let stations = load_embedded_stations()?;
+
+        // Wrap all v1 -> v2 schema DDL, ALTER TABLE, station seeding, and user_version
+        // update in a single transaction so any migration failure rolls back cleanly.
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "
             CREATE TABLE IF NOT EXISTS journeys (
                 id TEXT PRIMARY KEY,
                 label TEXT NOT NULL,
@@ -70,6 +82,7 @@ impl Storage {
                 boarding_station TEXT,
                 boarding_date TEXT,
                 origin_date_confirmed INTEGER NOT NULL DEFAULT 0,
+                route_confirmed INTEGER NOT NULL DEFAULT 0,
                 travel_class TEXT NOT NULL,
                 passengers_protected TEXT NOT NULL,
                 automatic_mode INTEGER NOT NULL DEFAULT 0,
@@ -113,8 +126,65 @@ impl Storage {
             );
 
             CREATE INDEX IF NOT EXISTS idx_activity_log_ts ON activity_log(timestamp_ms DESC);
+
+            CREATE TABLE IF NOT EXISTS stations (
+                code TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                city TEXT NOT NULL,
+                state TEXT NOT NULL,
+                source TEXT NOT NULL,
+                dataset_version TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS train_routes_cache (
+                train_number TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                source TEXT NOT NULL,
+                retrieved_at_ist TEXT NOT NULL,
+                freshness TEXT NOT NULL
+            );
             ",
         )?;
+
+        if current_version < 2 {
+            let has_route_confirmed: bool = tx
+                .prepare(
+                    "SELECT 1 FROM pragma_table_info('journeys') WHERE name = 'route_confirmed'",
+                )?
+                .exists([])?;
+            if !has_route_confirmed {
+                tx.execute(
+                    "ALTER TABLE journeys ADD COLUMN route_confirmed INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )?;
+            }
+        }
+
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO stations (code, name, city, state, source, dataset_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(code) DO UPDATE SET
+                    name = excluded.name,
+                    city = excluded.city,
+                    state = excluded.state,
+                    source = excluded.source,
+                    dataset_version = excluded.dataset_version",
+            )?;
+            for st in &stations {
+                stmt.execute(params![
+                    st.code,
+                    st.name,
+                    st.city,
+                    st.state,
+                    st.source,
+                    st.dataset_version
+                ])?;
+            }
+        }
+
+        tx.execute("PRAGMA user_version = 2", [])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -161,9 +231,9 @@ impl Storage {
             INSERT INTO journeys (
                 id, label, train_number, train_name, from_station, to_station,
                 journey_date, origin_departure_date, origin_departure_time,
-                boarding_station, boarding_date, origin_date_confirmed,
+                boarding_station, boarding_date, origin_date_confirmed, route_confirmed,
                 travel_class, passengers_protected, automatic_mode, lead_time_minutes, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
             ON CONFLICT(id) DO UPDATE SET
                 label = excluded.label,
                 train_number = excluded.train_number,
@@ -176,6 +246,7 @@ impl Storage {
                 boarding_station = excluded.boarding_station,
                 boarding_date = excluded.boarding_date,
                 origin_date_confirmed = excluded.origin_date_confirmed,
+                route_confirmed = excluded.route_confirmed,
                 travel_class = excluded.travel_class,
                 passengers_protected = excluded.passengers_protected,
                 automatic_mode = excluded.automatic_mode,
@@ -194,6 +265,7 @@ impl Storage {
                 journey.boarding_station,
                 journey.boarding_date,
                 i32::from(journey.origin_date_confirmed),
+                i32::from(journey.route_confirmed),
                 travel_class_json,
                 passengers_protected,
                 i32::from(journey.automatic_mode),
@@ -209,15 +281,15 @@ impl Storage {
         let mut stmt = conn.prepare(
             "SELECT id, label, train_number, train_name, from_station, to_station,
                     journey_date, origin_departure_date, origin_departure_time,
-                    boarding_station, boarding_date, origin_date_confirmed,
+                    boarding_station, boarding_date, origin_date_confirmed, route_confirmed,
                     travel_class, passengers_protected, automatic_mode, lead_time_minutes, created_at
              FROM journeys
              ORDER BY created_at DESC",
         )?;
 
         let rows = stmt.query_map([], |row| {
-            let travel_class_str: String = row.get(12)?;
-            let passengers_protected: String = row.get(13)?;
+            let travel_class_str: String = row.get(13)?;
+            let passengers_protected: String = row.get(14)?;
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -231,11 +303,12 @@ impl Storage {
                 row.get::<_, Option<String>>(9)?,
                 row.get::<_, Option<String>>(10)?,
                 row.get::<_, i32>(11)? != 0,
+                row.get::<_, i32>(12)? != 0,
                 travel_class_str,
                 passengers_protected,
-                row.get::<_, i32>(14)? != 0,
-                row.get::<_, u32>(15)?,
-                row.get::<_, i64>(16)?,
+                row.get::<_, i32>(15)? != 0,
+                row.get::<_, u32>(16)?,
+                row.get::<_, i64>(17)?,
             ))
         })?;
 
@@ -254,6 +327,7 @@ impl Storage {
                 boarding_station,
                 boarding_date,
                 origin_date_confirmed,
+                route_confirmed,
                 travel_class_str,
                 passengers_protected,
                 automatic_mode,
@@ -278,6 +352,7 @@ impl Storage {
                 boarding_station,
                 boarding_date,
                 origin_date_confirmed,
+                route_confirmed,
                 travel_class,
                 passengers,
                 automatic_mode,
@@ -529,6 +604,76 @@ impl Storage {
         Ok(affected == 1)
     }
 
+    pub fn search_stations(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<StationRecord>, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT code, name, city, state, source, dataset_version
+             FROM stations
+             ORDER BY code ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(StationRecord {
+                code: row.get(0)?,
+                name: row.get(1)?,
+                city: row.get(2)?,
+                state: row.get(3)?,
+                source: row.get(4)?,
+                dataset_version: row.get(5)?,
+                verified: true,
+            })
+        })?;
+        let mut all = Vec::new();
+        for r in rows {
+            all.push(r?);
+        }
+        Ok(search_in_memory(&all, query, limit))
+    }
+
+    pub fn cache_train_route(&self, info: &TrainScheduleInfo) -> Result<(), StorageError> {
+        let payload_json = serde_json::to_string(info)?;
+        let freshness_str = serde_json::to_string(&info.freshness)?;
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        conn.execute(
+            "INSERT INTO train_routes_cache (train_number, payload_json, source, retrieved_at_ist, freshness)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(train_number) DO UPDATE SET
+                payload_json = excluded.payload_json,
+                source = excluded.source,
+                retrieved_at_ist = excluded.retrieved_at_ist,
+                freshness = excluded.freshness",
+            params![
+                info.train_number,
+                payload_json,
+                info.source,
+                info.retrieved_at_ist,
+                freshness_str
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_cached_train_route(
+        &self,
+        train_number: &str,
+    ) -> Result<Option<TrainScheduleInfo>, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let payload: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM train_routes_cache WHERE train_number = ?1",
+                params![train_number.trim()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match payload {
+            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            None => Ok(None),
+        }
+    }
+
     pub fn get_setting(&self, key: &str) -> Result<Option<String>, StorageError> {
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
         let val = conn
@@ -619,6 +764,7 @@ mod tests {
             boarding_station: None,
             boarding_date: None,
             origin_date_confirmed: true,
+            route_confirmed: true,
             travel_class: TravelClass::ThirdAc,
             passengers: vec![Passenger {
                 id: "p1".to_string(),
@@ -727,5 +873,182 @@ mod tests {
         // Both tables must remain empty: no orphan journey or orphan schedule job.
         assert!(store.list_journeys().expect("list journeys").is_empty());
         assert!(store.list_schedule_jobs().expect("list jobs").is_empty());
+    }
+
+    #[test]
+    fn seeds_stations_and_caches_train_routes_across_v2_migration() {
+        let store = Storage::open_in_memory().expect("in-memory db");
+        let results = store.search_stations("ndls", 5).expect("search stations");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].code, "NDLS");
+        // Station directory is unverified offline reference data, never falsely marked verified
+        assert!(!results[0].verified);
+
+        let provider = crate::train_provider::ReferenceFixtureProvider;
+        let info = crate::train_provider::TrainDataProvider::lookup_train(&provider, "12301")
+            .expect("lookup")
+            .expect("12301");
+        store.cache_train_route(&info).expect("cache route");
+        let cached = store
+            .get_cached_train_route("12301")
+            .expect("get cached")
+            .expect("cached exists");
+        assert_eq!(cached.origin_station, "HWH");
+        assert_eq!(cached.destination_station, "NDLS");
+    }
+
+    #[test]
+    fn failed_v2_migration_rolls_back_and_preserves_v1_database() {
+        let db_path = std::env::temp_dir().join(format!(
+            "tatkalx_v1_rollback_{}.sqlite3",
+            uuid::Uuid::new_v4()
+        ));
+
+        // Create a v1 database with a DPAPI-protected journey and a trigger that forces v2 station seeding to fail.
+        {
+            let conn = Connection::open(&db_path).expect("open v1 db");
+            conn.execute_batch(
+                "
+                CREATE TABLE journeys (
+                    id TEXT PRIMARY KEY,
+                    label TEXT NOT NULL,
+                    train_number TEXT NOT NULL,
+                    train_name TEXT NOT NULL,
+                    from_station TEXT NOT NULL,
+                    to_station TEXT NOT NULL,
+                    journey_date TEXT NOT NULL,
+                    origin_departure_date TEXT,
+                    origin_departure_time TEXT,
+                    boarding_station TEXT,
+                    boarding_date TEXT,
+                    origin_date_confirmed INTEGER NOT NULL DEFAULT 0,
+                    travel_class TEXT NOT NULL,
+                    passengers_protected TEXT NOT NULL,
+                    automatic_mode INTEGER NOT NULL DEFAULT 0,
+                    lead_time_minutes INTEGER NOT NULL DEFAULT 10,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE stations (
+                    code TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    city TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    dataset_version TEXT NOT NULL
+                );
+                CREATE TRIGGER abort_station_seed
+                BEFORE INSERT ON stations
+                BEGIN
+                    SELECT RAISE(ABORT, 'simulated migration failure');
+                END;
+                PRAGMA user_version = 1;
+                ",
+            )
+            .expect("create v1 schema");
+
+            let passengers_protected = protect_string(
+                r#"[{"id":"p1","name":"Riya Sen","age":26,"gender":"Female","berth":"Lower"}]"#,
+            )
+            .expect("dpapi protect");
+            conn.execute(
+                "INSERT INTO journeys (
+                    id, label, train_number, train_name, from_station, to_station,
+                    journey_date, origin_departure_date, origin_departure_time,
+                    boarding_station, boarding_date, origin_date_confirmed,
+                    travel_class, passengers_protected, automatic_mode, lead_time_minutes, created_at
+                ) VALUES ('j-v1', 'Legacy', '12301', 'Rajdhani', 'HWH', 'NDLS', '2027-02-10', '2027-02-10', '16:50', NULL, NULL, 1, '\"3A\"', ?1, 0, 10, 1700000000000)",
+                params![passengers_protected],
+            )
+            .expect("insert v1 journey");
+        }
+
+        // Opening Storage triggers v2 migration, which fails on station seeding and must roll back.
+        let err = Storage::open(&db_path)
+            .err()
+            .expect("migration should fail");
+        assert!(matches!(err, StorageError::Db(_)));
+
+        // Verify v1 database is still intact, user_version remained 1, and DPAPI passenger data is preserved.
+        {
+            let conn = Connection::open(&db_path).expect("reopen v1 db");
+            let version: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .expect("user_version");
+            assert_eq!(version, 1);
+            let has_route_confirmed: bool = conn
+                .prepare(
+                    "SELECT 1 FROM pragma_table_info('journeys') WHERE name = 'route_confirmed'",
+                )
+                .expect("pragma")
+                .exists([])
+                .expect("exists");
+            assert!(!has_route_confirmed);
+            let protected: String = conn
+                .query_row(
+                    "SELECT passengers_protected FROM journeys WHERE id = 'j-v1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("query v1 journey");
+            let decrypted = unprotect_string(&protected).expect("decrypt v1 passenger");
+            assert!(decrypted.contains("Riya Sen"));
+        }
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("sqlite3-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("sqlite3-shm"));
+    }
+
+    #[test]
+    fn provider_failure_does_not_corrupt_existing_saved_journey() {
+        let store = Storage::open_in_memory().expect("in-memory db");
+        let journey = make_journey();
+        let job = build_schedule_job(&journey, ist_now()).expect("build job");
+        store
+            .upsert_journey_and_schedule_tx(&journey, &job)
+            .expect("save initial journey");
+
+        // Simulate provider failure via lookup_with_fallback
+        let failing_res = crate::train_provider::lookup_with_fallback(
+            &FailingTestProvider,
+            &journey.train_number,
+        );
+        assert!(failing_res.schedule.is_none());
+        assert!(failing_res.manual_fallback_required);
+
+        // Existing saved journey and schedule job must remain intact
+        let loaded = store.list_journeys().expect("list journeys");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, journey.id);
+        let jobs = store.list_schedule_jobs().expect("list jobs");
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].id, job.id);
+    }
+
+    struct FailingTestProvider;
+
+    impl crate::train_provider::TrainDataProvider for FailingTestProvider {
+        fn provider_id(&self) -> &'static str {
+            "failing-test"
+        }
+
+        fn provider_name(&self) -> &'static str {
+            "Failing Test Provider"
+        }
+
+        fn is_live_provider(&self) -> bool {
+            false
+        }
+
+        fn lookup_train(
+            &self,
+            _train_number: &str,
+        ) -> Result<Option<TrainScheduleInfo>, crate::train_provider::TrainProviderError> {
+            Err(
+                crate::train_provider::TrainProviderError::ProviderUnavailable {
+                    reason: "Simulated outage".to_string(),
+                },
+            )
+        }
     }
 }

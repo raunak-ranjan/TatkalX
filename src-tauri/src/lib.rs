@@ -6,7 +6,9 @@ pub mod notifications;
 pub mod schedule;
 pub mod scheduler;
 pub mod secure_store;
+pub mod stations;
 pub mod storage;
+pub mod train_provider;
 
 use std::sync::Arc;
 
@@ -21,6 +23,7 @@ use crate::notifications::TauriNotifier;
 use crate::schedule::ScheduleStatus;
 use crate::scheduler::SchedulerService;
 use crate::storage::Storage;
+use crate::train_provider::ReferenceFixtureProvider;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -38,6 +41,7 @@ pub fn run() {
 
             let notifier = Arc::new(TauriNotifier::new(app.handle().clone()));
             let opener = Arc::new(TauriUrlOpener::new(app.handle().clone()));
+            let train_provider = Arc::new(ReferenceFixtureProvider);
             let scheduler = SchedulerService::new(storage.clone(), notifier, opener.clone());
 
             scheduler.spawn_background_loop();
@@ -46,6 +50,7 @@ pub fn run() {
                 storage,
                 scheduler,
                 opener,
+                train_provider,
             });
 
             setup_tray(app)?;
@@ -81,6 +86,9 @@ pub fn run() {
             commands::save_journey,
             commands::delete_journey,
             commands::import_legacy_journeys,
+            commands::search_stations,
+            commands::lookup_train,
+            commands::validate_journey_route,
             commands::set_scheduler_paused,
             commands::cancel_schedule_job,
             commands::complete_schedule_job,

@@ -8,21 +8,27 @@ import {
   hideMainWindowNative,
   isTauriRuntime,
   loadAutomationSnapshot,
+  lookupTrainNative,
   normalizeJourney,
   openOfficialIrctcNowNative,
   quitAppNative,
   runLatePreparationNative,
   saveJourneyNative,
+  searchStationsNative,
   setAutostartEnabledNative,
   setSchedulerPausedNative,
   subscribeAutomationEvents,
+  validateJourneyRouteNative,
 } from "./backend";
 import type {
   AutomationSnapshot,
   Journey,
   Passenger,
+  RouteValidationReport,
   ScheduleJob,
   ScheduleStatus,
+  StationRecord,
+  TrainLookupResponse,
   TravelClass,
 } from "./types";
 
@@ -44,6 +50,7 @@ const emptyForm = (): JourneyForm => ({
   boardingStation: "",
   boardingDate: "",
   originDateConfirmed: false,
+  routeConfirmed: false,
   travelClass: "3A",
   passengers: [],
   automaticMode: false,
@@ -136,6 +143,8 @@ export default function App() {
   const [tab, setTab] = useState<"overview" | "journeys" | "automation" | "passengers" | "readiness">("overview");
   const [notice, setNotice] = useState("");
   const [check, setCheck] = useState([true, false, false, false]);
+  const [trainLookup, setTrainLookup] = useState<TrainLookupResponse | null>(null);
+  const [routeReport, setRouteReport] = useState<RouteValidationReport | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -195,11 +204,15 @@ export default function App() {
   function openNew() {
     setEditing(null);
     setForm(emptyForm());
+    setTrainLookup(null);
+    setRouteReport(null);
     setModal(true);
   }
 
   function openEdit(j: Journey) {
     setEditing(j.id);
+    setTrainLookup(null);
+    setRouteReport(null);
     setForm({
       label: j.label,
       trainNumber: j.trainNumber,
@@ -212,12 +225,69 @@ export default function App() {
       boardingStation: j.boardingStation ?? "",
       boardingDate: j.boardingDate ?? "",
       originDateConfirmed: j.originDateConfirmed,
+      routeConfirmed: j.routeConfirmed,
       travelClass: j.travelClass,
       passengers: [...j.passengers],
       automaticMode: j.automaticMode,
       leadTimeMinutes: j.leadTimeMinutes,
     });
     setModal(true);
+  }
+
+  async function handleLookupTrain() {
+    if (!/^\d{5}$/.test(form.trainNumber.trim())) {
+      setNotice("Enter a 5-digit train number before looking up.");
+      return;
+    }
+    try {
+      const res = await lookupTrainNative(form.trainNumber.trim());
+      setTrainLookup(res);
+      if (res.schedule) {
+        const s = res.schedule;
+        setForm((f) => ({
+          ...f,
+          trainName: s.trainName,
+          from: f.from.trim() ? f.from : s.originStation,
+          to: f.to.trim() ? f.to : s.destinationStation,
+          originDepartureTime: s.originDepartureTime ?? f.originDepartureTime,
+        }));
+        setNotice(`Loaded ${s.trainNumber} (${res.isLive ? "Live" : "Offline Reference"}).`);
+      } else {
+        setNotice(res.notice);
+      }
+    } catch (err) {
+      setNotice(`Train lookup failed: ${String(err)}`);
+    }
+  }
+
+  async function handleValidateRoute() {
+    if (
+      !/^\d{5}$/.test(form.trainNumber.trim()) ||
+      !form.trainName.trim() ||
+      !form.from.trim() ||
+      !form.to.trim() ||
+      !form.journeyDate
+    ) {
+      setNotice("Complete train number, name, stations, and journey date first.");
+      return;
+    }
+    try {
+      const report = await validateJourneyRouteNative(
+        normalizeJourney({
+          ...form,
+          id: editing ?? "preview",
+          createdAt: Date.now(),
+        })
+      );
+      setRouteReport(report);
+      if (report.status === "providerVerified") {
+        setForm((f) => ({ ...f, routeConfirmed: true }));
+      }
+      setNotice(report.note);
+    } catch (err) {
+      setRouteReport(null);
+      setNotice(String(err));
+    }
   }
 
   function addPassenger() {
@@ -294,6 +364,10 @@ export default function App() {
       setNotice("Enter and confirm the originating departure date before enabling Automatic Mode.");
       return;
     }
+    if (form.automaticMode && !form.routeConfirmed) {
+      setNotice("Verify or manually confirm the train route before enabling Automatic Mode.");
+      return;
+    }
 
     const existing = editing ? journeys.find((j) => j.id === editing) : undefined;
     const payload = normalizeJourney({
@@ -342,6 +416,11 @@ export default function App() {
       }
       if (!j.originDepartureDate?.trim() || !j.originDateConfirmed) {
         setNotice("Confirm the originating departure date first before enabling Automatic Mode.");
+        openEdit(j);
+        return;
+      }
+      if (!j.routeConfirmed) {
+        setNotice("Verify or manually confirm the train route before enabling Automatic Mode.");
         openEdit(j);
         return;
       }
@@ -989,16 +1068,27 @@ export default function App() {
                 />
               </Field>
               <Field label="Train number *">
-                <input
-                  value={form.trainNumber}
-                  placeholder="e.g. 12301"
-                  onChange={(e) =>
-                    setForm((f) => ({
-                      ...f,
-                      trainNumber: e.target.value.replace(/\D/g, "").slice(0, 5),
-                    }))
-                  }
-                />
+                <div className="input-with-btn">
+                  <input
+                    value={form.trainNumber}
+                    placeholder="e.g. 12301"
+                    onChange={(e) => {
+                      setTrainLookup(null);
+                      setRouteReport(null);
+                      setForm((f) => ({
+                        ...f,
+                        trainNumber: e.target.value.replace(/\D/g, "").slice(0, 5),
+                      }));
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="secondary-btn"
+                    onClick={() => void handleLookupTrain()}
+                  >
+                    Lookup
+                  </button>
+                </div>
               </Field>
               <Field label="Train name *" wide>
                 <input
@@ -1007,20 +1097,24 @@ export default function App() {
                   onChange={(e) => setForm((f) => ({ ...f, trainName: e.target.value }))}
                 />
               </Field>
-              <Field label="From station *">
-                <input
-                  value={form.from}
-                  placeholder="Station code or name"
-                  onChange={(e) => setForm((f) => ({ ...f, from: e.target.value.toUpperCase() }))}
-                />
-              </Field>
-              <Field label="To station *">
-                <input
-                  value={form.to}
-                  placeholder="Station code or name"
-                  onChange={(e) => setForm((f) => ({ ...f, to: e.target.value.toUpperCase() }))}
-                />
-              </Field>
+              <StationField
+                label="From station (origin) *"
+                value={form.from}
+                placeholder="Search code or name (e.g. HWH)"
+                onChange={(val) => {
+                  setRouteReport(null);
+                  setForm((f) => ({ ...f, from: val }));
+                }}
+              />
+              <StationField
+                label="To station (destination) *"
+                value={form.to}
+                placeholder="Search code or name (e.g. NDLS)"
+                onChange={(val) => {
+                  setRouteReport(null);
+                  setForm((f) => ({ ...f, to: val }));
+                }}
+              />
               <Field label="Journey date *">
                 <input
                   type="date"
@@ -1061,15 +1155,15 @@ export default function App() {
                   }
                 />
               </Field>
-              <Field label="Boarding station (if different)">
-                <input
-                  value={form.boardingStation ?? ""}
-                  placeholder="Optional boarding code"
-                  onChange={(e) =>
-                    setForm((f) => ({ ...f, boardingStation: e.target.value.toUpperCase() }))
-                  }
-                />
-              </Field>
+              <StationField
+                label="Boarding station (if different)"
+                value={form.boardingStation ?? ""}
+                placeholder="Optional boarding station"
+                onChange={(val) => {
+                  setRouteReport(null);
+                  setForm((f) => ({ ...f, boardingStation: val }));
+                }}
+              />
               <Field label="Boarding date (if different)">
                 <input
                   type="date"
@@ -1106,6 +1200,16 @@ export default function App() {
                 <label className="inline-check">
                   <input
                     type="checkbox"
+                    checked={form.routeConfirmed}
+                    onChange={(e) =>
+                      setForm((f) => ({ ...f, routeConfirmed: e.target.checked }))
+                    }
+                  />
+                  <span>I manually confirm this train route against official IRCTC</span>
+                </label>
+                <label className="inline-check">
+                  <input
+                    type="checkbox"
                     checked={form.automaticMode}
                     onChange={(e) =>
                       setForm((f) => ({ ...f, automaticMode: e.target.checked }))
@@ -1115,6 +1219,65 @@ export default function App() {
                 </label>
               </div>
             </div>
+
+            {trainLookup && (
+              <div className="provider-box">
+                <div className="provider-head">
+                  <b>{trainLookup.providerName}</b>
+                  <span className={`precision-badge ${trainLookup.isLive ? "confirmed" : "estimated"}`}>
+                    {trainLookup.schedule
+                      ? trainLookup.schedule.freshness === "stale"
+                        ? "Stale Cache"
+                        : trainLookup.isLive
+                          ? "Live"
+                          : "Offline Reference"
+                      : "Manual Fallback"}
+                  </span>
+                </div>
+                <p>{trainLookup.notice}</p>
+                {trainLookup.schedule && (
+                  <>
+                    <small className="provider-meta">
+                      Origin: {trainLookup.schedule.originStation} →{" "}
+                      {trainLookup.schedule.destinationStation} · Retrieved{" "}
+                      {fmtIstIso(trainLookup.schedule.retrievedAtIst)}
+                    </small>
+                    <div className="route-chips">
+                      {trainLookup.schedule.route.map((stop) => (
+                        <span key={stop.sequence} className="route-chip">
+                          {stop.sequence}. {stop.stationCode}
+                          {stop.dayOffset > 0 ? ` (+${stop.dayOffset}d)` : ""}
+                        </span>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+
+            <div className="route-verify-row">
+              <button
+                type="button"
+                className="secondary-btn"
+                onClick={() => void handleValidateRoute()}
+              >
+                Verify route against provider
+              </button>
+              {routeReport && (
+                <span
+                  className={`precision-badge ${routeReport.status === "providerVerified" ? "confirmed" : "estimated"}`}
+                >
+                  {routeReport.status === "providerVerified"
+                    ? "Provider Verified"
+                    : routeReport.status === "offlineReference"
+                      ? "Offline Reference"
+                      : routeReport.status === "staleCached"
+                        ? "Stale Cache"
+                        : "Unverified Manual"}
+                </span>
+              )}
+            </div>
+            {routeReport && <p className="calc-note">{routeReport.note}</p>}
 
             {UNSUPPORTED_TATKAL_CLASSES.has(form.travelClass) ? (
               <div className="modal-preview">
@@ -1227,6 +1390,84 @@ function Field({
       <span>{label}</span>
       {children}
     </label>
+  );
+}
+
+function StationField({
+  label,
+  value,
+  placeholder,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  placeholder: string;
+  onChange: (next: string) => void;
+}) {
+  const [matches, setMatches] = useState<StationRecord[]>([]);
+  const [open, setOpen] = useState(false);
+
+  async function queryStations(q: string) {
+    try {
+      const res = await searchStationsNative(q);
+      setMatches(res.results);
+    } catch {
+      setMatches([]);
+    }
+  }
+
+  const normalized = value.trim().toUpperCase();
+  const inReferenceDir = normalized.length > 0 && matches.some((m) => m.code === normalized);
+
+  return (
+    <div className="field station-field">
+      <div className="station-label-row">
+        <span>{label}</span>
+        {normalized && (
+          <small className={inReferenceDir ? "verified-tag" : "unverified-tag"}>
+            {inReferenceDir ? "Reference Match" : "Manual / Unverified"}
+          </small>
+        )}
+      </div>
+      <input
+        value={value}
+        placeholder={placeholder}
+        onFocus={() => {
+          setOpen(true);
+          void queryStations(value);
+        }}
+        onBlur={() => {
+          window.setTimeout(() => setOpen(false), 160);
+        }}
+        onChange={(e) => {
+          const next = e.target.value.toUpperCase();
+          onChange(next);
+          setOpen(true);
+          void queryStations(next);
+        }}
+      />
+      {open && matches.length > 0 && (
+        <div className="station-dropdown">
+          {matches.map((st) => (
+            <button
+              type="button"
+              key={st.code}
+              className="station-option"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                onChange(st.code);
+                setOpen(false);
+              }}
+            >
+              <b>{st.code}</b>
+              <span>
+                {st.name} · {st.city}, {st.state}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
   );
 }
 

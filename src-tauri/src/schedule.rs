@@ -70,6 +70,8 @@ pub enum ScheduleError {
         "Confirmed originating-station departure date is required before enabling Automatic Mode."
     )]
     OriginDateConfirmationRequired,
+    #[error("Train route must be verified or manually confirmed before enabling Automatic Mode.")]
+    RouteConfirmationRequired,
     #[error("Failed to resolve IST date/time for {date} {time}")]
     TimezoneResolutionFailed { date: String, time: String },
     #[error("Date arithmetic overflow")]
@@ -189,6 +191,9 @@ pub fn build_schedule_job(
     if journey.automatic_mode && calc.precision != CalculationPrecision::Confirmed {
         return Err(ScheduleError::OriginDateConfirmationRequired);
     }
+    if journey.automatic_mode && !journey.route_confirmed {
+        return Err(ScheduleError::RouteConfirmationRequired);
+    }
 
     let status = if !journey.automatic_mode {
         ScheduleStatus::Disabled
@@ -244,6 +249,7 @@ mod tests {
             boarding_station: None,
             boarding_date: None,
             origin_date_confirmed: false,
+            route_confirmed: true,
             travel_class: class,
             passengers: vec![Passenger {
                 id: "p1".to_string(),
@@ -438,6 +444,16 @@ mod tests {
         assert_eq!(
             build_schedule_job(&unconfirmed, ist_now()),
             Err(ScheduleError::OriginDateConfirmationRequired)
+        );
+
+        let mut unconfirmed_route = base_journey(TravelClass::ThirdAc);
+        unconfirmed_route.origin_departure_date = Some("2026-12-20".to_string());
+        unconfirmed_route.origin_date_confirmed = true;
+        unconfirmed_route.route_confirmed = false;
+        unconfirmed_route.automatic_mode = true;
+        assert_eq!(
+            build_schedule_job(&unconfirmed_route, ist_now()),
+            Err(ScheduleError::RouteConfirmationRequired)
         );
     }
 

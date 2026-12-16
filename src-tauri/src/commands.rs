@@ -4,16 +4,24 @@ use tauri_plugin_autostart::ManagerExt;
 
 use crate::activity_log::ActivityEntry;
 use crate::browser::UrlOpener;
-use crate::journey::Journey;
+use crate::journey::{
+    validate_journey, validate_journey_against_route, Journey, RouteValidationReport,
+    RouteValidationStatus,
+};
 use crate::schedule::ScheduleJob;
 use crate::scheduler::SchedulerService;
 use crate::secure_store::protection_mode_label;
+use crate::stations::{station_dataset_provenance, StationSearchResponse};
 use crate::storage::Storage;
+use crate::train_provider::{
+    lookup_with_fallback, FreshnessStatus, TrainDataProvider, TrainLookupResponse,
+};
 
 pub struct AppState {
     pub storage: Storage,
     pub scheduler: SchedulerService,
     pub opener: std::sync::Arc<dyn UrlOpener>,
+    pub train_provider: std::sync::Arc<dyn TrainDataProvider>,
 }
 
 #[derive(Debug, Serialize)]
@@ -64,8 +72,82 @@ pub fn save_journey(
     state: State<'_, AppState>,
     journey: Journey,
 ) -> Result<AutomationSnapshot, String> {
+    if journey.automatic_mode {
+        if let Ok(Some(route)) = state.train_provider.lookup_train(&journey.train_number) {
+            validate_journey_against_route(&journey, &route).map_err(|e| e.to_string())?;
+        }
+    }
     state.scheduler.save_journey_and_schedule(&journey)?;
     build_snapshot(&app, &state)
+}
+
+#[tauri::command]
+pub fn search_stations(
+    state: State<'_, AppState>,
+    query: String,
+) -> Result<StationSearchResponse, String> {
+    let results = state
+        .storage
+        .search_stations(&query, 12)
+        .map_err(|e| e.to_string())?;
+    Ok(StationSearchResponse {
+        query,
+        results,
+        provenance: station_dataset_provenance(),
+    })
+}
+
+#[tauri::command]
+pub fn lookup_train(
+    state: State<'_, AppState>,
+    train_number: String,
+) -> Result<TrainLookupResponse, String> {
+    let mut res = lookup_with_fallback(state.train_provider.as_ref(), &train_number);
+    if let Some(ref schedule) = res.schedule {
+        let _ = state.storage.cache_train_route(schedule);
+    } else if res.manual_fallback_required {
+        if let Ok(Some(mut cached)) = state.storage.get_cached_train_route(&train_number) {
+            cached.freshness = FreshnessStatus::Stale;
+            cached.is_live = false;
+            res.schedule = Some(cached);
+            res.manual_fallback_required = false;
+            res.notice =
+                "Provider unavailable; loaded cached route (Stale). Verify against official IRCTC."
+                    .to_string();
+        }
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub fn validate_journey_route(
+    state: State<'_, AppState>,
+    journey: Journey,
+) -> Result<RouteValidationReport, String> {
+    validate_journey(&journey).map_err(|e| e.to_string())?;
+    if let Ok(Some(route)) = state.train_provider.lookup_train(&journey.train_number) {
+        return validate_journey_against_route(&journey, &route).map_err(|e| e.to_string());
+    }
+    if let Ok(Some(cached)) = state.storage.get_cached_train_route(&journey.train_number) {
+        return validate_journey_against_route(&journey, &cached).map_err(|e| e.to_string());
+    }
+    let effective_boarding = journey
+        .boarding_station
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| journey.from.trim())
+        .to_uppercase();
+    Ok(RouteValidationReport {
+        status: RouteValidationStatus::Unverified,
+        origin_station: journey.from.trim().to_uppercase(),
+        effective_boarding_station: effective_boarding,
+        destination_station: journey.to.trim().to_uppercase(),
+        boarding_day_offset: 0,
+        freshness: FreshnessStatus::Unverified,
+        manual_confirmation_required: true,
+        note: "No train route data available from provider; confirm route and originating departure date manually against IRCTC.".to_string(),
+    })
 }
 
 #[tauri::command]
