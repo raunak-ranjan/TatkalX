@@ -1,0 +1,34 @@
+# TatkalX Automation Architecture
+
+## Operating model
+TatkalX is a local desktop preparation assistant. The user configures a journey and an opening-time schedule. A native Rust service owns scheduling so it is not dependent on a React component being mounted. At the configured time it validates the job, records an execution event, notifies the user, foregrounds the app when possible, and opens the official IRCTC website. The user performs authentication, verification, booking submission, and payment.
+
+## Proposed modules
+- `journey`: validated journey and passenger domain models.
+- `schedule`: IST calculation, schedule state machine, duplicate prevention, missed-run recovery.
+- `storage`: SQLite persistence and schema migrations.
+- `secure_store`: OS-backed protection for sensitive local fields; no custom cryptography.
+- `notifications`: Windows desktop notifications and in-app activity events.
+- `browser`: opening the official IRCTC URL and basic browser readiness only.
+- `activity_log`: durable audit trail of scheduled and executed actions.
+
+## Schedule state machine
+`Disabled -> Scheduled -> Preparing -> ActionNeeded -> Completed`
+
+Exceptional states: `Missed`, `Failed`, `Cancelled`. A job must have an idempotency key so restarts or repeated timer ticks cannot trigger it twice. Missed jobs must never silently launch a late booking workflow; require a clear user choice to run preparation late or dismiss it.
+
+## Reliability model
+- Store schedules persistently before acknowledging that they are enabled.
+- Re-check wall-clock time when a wait completes; do not trust a long sleep alone.
+- Recover jobs on startup and explain missed schedules.
+- Warn that Windows sleep/shutdown and network outages can prevent timely actions.
+- Provide Pause All and per-job Cancel controls.
+
+## Security model
+- Never collect/store passwords, OTPs, UPI PINs, payment credentials, or Aadhaar numbers.
+- Use Windows DPAPI or a vetted OS credential store for sensitive passenger data encryption keys.
+- Keep database access local and use parameterized queries.
+- Do not send passenger data to analytics or external services.
+
+## Compliance boundary
+No CAPTCHA/OTP bypass, bot-detection evasion, fingerprint spoofing, hidden API usage, automated booking submission, or payment approval. All IRCTC protected steps remain user-operated.

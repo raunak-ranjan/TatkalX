@@ -1,0 +1,19 @@
+# Dependencies
+node_modules/
+
+# Frontend build outputs
+dist/
+tsconfig.tsbuildinfo
+
+# Rust / Tauri build outputs
+src-tauri/target/
+
+# Local databases, logs, and environment secrets
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+*.log
+.env
+.env.*

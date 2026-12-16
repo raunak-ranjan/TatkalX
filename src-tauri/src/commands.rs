@@ -1,0 +1,179 @@
+use serde::Serialize;
+use tauri::{AppHandle, Manager, State};
+use tauri_plugin_autostart::ManagerExt;
+
+use crate::activity_log::ActivityEntry;
+use crate::browser::UrlOpener;
+use crate::journey::Journey;
+use crate::schedule::ScheduleJob;
+use crate::scheduler::SchedulerService;
+use crate::secure_store::protection_mode_label;
+use crate::storage::Storage;
+
+pub struct AppState {
+    pub storage: Storage,
+    pub scheduler: SchedulerService,
+    pub opener: std::sync::Arc<dyn UrlOpener>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationSnapshot {
+    pub journeys: Vec<Journey>,
+    pub jobs: Vec<ScheduleJob>,
+    pub activity_log: Vec<ActivityEntry>,
+    pub paused: bool,
+    pub protection_mode: String,
+    pub autostart_enabled: bool,
+}
+
+fn build_snapshot(app: &AppHandle, state: &AppState) -> Result<AutomationSnapshot, String> {
+    let journeys = state.storage.list_journeys().map_err(|e| e.to_string())?;
+    let jobs = state
+        .storage
+        .list_schedule_jobs()
+        .map_err(|e| e.to_string())?;
+    let activity_log = state
+        .storage
+        .list_activity(100)
+        .map_err(|e| e.to_string())?;
+    let paused = state.scheduler.is_paused().map_err(|e| e.to_string())?;
+    let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
+
+    Ok(AutomationSnapshot {
+        journeys,
+        jobs,
+        activity_log,
+        paused,
+        protection_mode: protection_mode_label().to_string(),
+        autostart_enabled,
+    })
+}
+
+#[tauri::command]
+pub fn get_automation_snapshot(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AutomationSnapshot, String> {
+    build_snapshot(&app, &state)
+}
+
+#[tauri::command]
+pub fn save_journey(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    journey: Journey,
+) -> Result<AutomationSnapshot, String> {
+    state
+        .storage
+        .upsert_journey(&journey)
+        .map_err(|e| e.to_string())?;
+    state.scheduler.sync_journey_schedule(&journey)?;
+    build_snapshot(&app, &state)
+}
+
+#[tauri::command]
+pub fn delete_journey(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    journey_id: String,
+) -> Result<AutomationSnapshot, String> {
+    state
+        .storage
+        .delete_journey(&journey_id)
+        .map_err(|e| e.to_string())?;
+    state.scheduler.notify_change();
+    build_snapshot(&app, &state)
+}
+
+#[tauri::command]
+pub fn import_legacy_journeys(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    journeys: Vec<Journey>,
+) -> Result<AutomationSnapshot, String> {
+    let existing = state.storage.list_journeys().map_err(|e| e.to_string())?;
+    if existing.is_empty() {
+        for j in journeys {
+            if state.storage.upsert_journey(&j).is_ok() {
+                let _ = state.scheduler.sync_journey_schedule(&j);
+            }
+        }
+    }
+    build_snapshot(&app, &state)
+}
+
+#[tauri::command]
+pub fn set_scheduler_paused(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    paused: bool,
+) -> Result<AutomationSnapshot, String> {
+    state
+        .scheduler
+        .set_paused(paused)
+        .map_err(|e| e.to_string())?;
+    build_snapshot(&app, &state)
+}
+
+#[tauri::command]
+pub fn cancel_schedule_job(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<AutomationSnapshot, String> {
+    state.scheduler.cancel_job(&job_id)?;
+    build_snapshot(&app, &state)
+}
+
+#[tauri::command]
+pub fn complete_schedule_job(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<AutomationSnapshot, String> {
+    state.scheduler.complete_job(&job_id)?;
+    build_snapshot(&app, &state)
+}
+
+#[tauri::command]
+pub fn run_late_preparation(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<AutomationSnapshot, String> {
+    state.scheduler.run_late_preparation(&job_id)?;
+    build_snapshot(&app, &state)
+}
+
+#[tauri::command]
+pub fn open_official_irctc_now(state: State<'_, AppState>) -> Result<(), String> {
+    state
+        .opener
+        .open_official_irctc()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_autostart_enabled(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    let manager = app.autolaunch();
+    if enabled {
+        manager.enable().map_err(|e| e.to_string())?;
+    } else {
+        manager.disable().map_err(|e| e.to_string())?;
+    }
+    manager.is_enabled().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn hide_main_window(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        win.hide().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn quit_app(app: AppHandle) {
+    app.exit(0);
+}

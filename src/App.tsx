@@ -1,0 +1,1252 @@
+import { useCallback, useEffect, useState } from "react";
+import {
+  cancelScheduleJobNative,
+  completeScheduleJobNative,
+  computeIstOpeningPreview,
+  deleteJourneyNative,
+  hideMainWindowNative,
+  isTauriRuntime,
+  loadAutomationSnapshot,
+  normalizeJourney,
+  openOfficialIrctcNowNative,
+  quitAppNative,
+  runLatePreparationNative,
+  saveJourneyNative,
+  setAutostartEnabledNative,
+  setSchedulerPausedNative,
+  subscribeAutomationEvents,
+} from "./backend";
+import type {
+  AutomationSnapshot,
+  Journey,
+  Passenger,
+  ScheduleJob,
+  ScheduleStatus,
+  TravelClass,
+} from "./types";
+
+const uid = () => crypto.randomUUID();
+const classes: TravelClass[] = ["1A", "2A", "3A", "3E", "CC", "SL", "2S"];
+const leadTimes = [0, 5, 10, 15, 30];
+
+type JourneyForm = Omit<Journey, "id" | "createdAt">;
+
+const emptyForm = (): JourneyForm => ({
+  label: "",
+  trainNumber: "",
+  trainName: "",
+  from: "",
+  to: "",
+  journeyDate: "",
+  originDepartureDate: "",
+  originDepartureTime: "",
+  boardingStation: "",
+  boardingDate: "",
+  originDateConfirmed: false,
+  travelClass: "3A",
+  passengers: [],
+  automaticMode: false,
+  leadTimeMinutes: 10,
+});
+
+function countdown(target: Date | null, now: number) {
+  if (!target) return "Add a journey date";
+  const diff = target.getTime() - now;
+  if (diff <= 0) return "Booking window has opened";
+  const days = Math.floor(diff / 86400000);
+  const hours = Math.floor((diff % 86400000) / 3600000);
+  const mins = Math.floor((diff % 3600000) / 60000);
+  const secs = Math.floor((diff % 60000) / 1000);
+  return `${days ? `${days}d ` : ""}${String(hours).padStart(2, "0")}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+function fmtDate(s: string) {
+  return s
+    ? new Date(`${s}T00:00:00+05:30`).toLocaleDateString("en-IN", {
+        timeZone: "Asia/Kolkata",
+        day: "2-digit",
+        month: "short",
+        year: "numeric",
+      })
+    : "Date not set";
+}
+
+function fmtIstIso(iso: string) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return (
+    new Intl.DateTimeFormat("en-IN", {
+      timeZone: "Asia/Kolkata",
+      day: "2-digit",
+      month: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: true,
+    }).format(d) + " IST"
+  );
+}
+
+function todayIstYmd() {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
+}
+
+function statusLabel(status: ScheduleStatus): string {
+  switch (status) {
+    case "disabled":
+      return "Disabled";
+    case "scheduled":
+      return "Scheduled";
+    case "preparing":
+      return "Preparing";
+    case "actionNeeded":
+      return "Action needed";
+    case "completed":
+      return "Completed";
+    case "missed":
+      return "Missed";
+    case "cancelled":
+      return "Cancelled";
+    case "failed":
+      return "Failed";
+  }
+}
+
+export default function App() {
+  const [snapshot, setSnapshot] = useState<AutomationSnapshot>({
+    journeys: [],
+    jobs: [],
+    activityLog: [],
+    paused: false,
+    protectionMode: "Loading local store…",
+    autostartEnabled: false,
+  });
+  const [selected, setSelected] = useState<string | null>(null);
+  const [now, setNow] = useState(Date.now());
+  const [modal, setModal] = useState(false);
+  const [editing, setEditing] = useState<string | null>(null);
+  const [form, setForm] = useState<JourneyForm>(emptyForm());
+  const [tab, setTab] = useState<"overview" | "journeys" | "automation" | "passengers" | "readiness">("overview");
+  const [notice, setNotice] = useState("");
+  const [check, setCheck] = useState([true, false, false, false]);
+
+  const refresh = useCallback(async () => {
+    try {
+      const next = await loadAutomationSnapshot();
+      setSnapshot(next);
+      setSelected((prev) =>
+        prev && next.journeys.some((j) => j.id === prev) ? prev : (next.journeys[0]?.id ?? null)
+      );
+    } catch (err) {
+      setNotice(`Failed to load schedules: ${String(err)}`);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+    let unlisten: (() => void) | undefined;
+    void subscribeAutomationEvents(() => {
+      void refresh();
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, [refresh]);
+
+  useEffect(() => {
+    const t = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+
+  useEffect(() => {
+    if (notice) {
+      const t = window.setTimeout(() => setNotice(""), 3200);
+      return () => clearTimeout(t);
+    }
+  }, [notice]);
+
+  const journeys = snapshot.journeys;
+  const jobs = snapshot.jobs;
+  const active = journeys.find((j) => j.id === selected) ?? journeys[0] ?? null;
+  const activePreview = active ? computeIstOpeningPreview(active) : null;
+  const target = activePreview?.openingDate ?? null;
+  const passengerCount = journeys.reduce((n, j) => n + j.passengers.length, 0);
+  const readiness = check.filter(Boolean).length;
+  const openingLabel = active
+    ? active.travelClass === "SL" || active.travelClass === "2S"
+      ? "11:00 AM IST · Non-AC"
+      : "10:00 AM IST · AC"
+    : "—";
+
+  const scheduledCount = jobs.filter(
+    (j) => j.status === "scheduled" || j.status === "preparing" || j.status === "actionNeeded"
+  ).length;
+  const jobByJourney = new Map<string, ScheduleJob>(jobs.map((job) => [job.journeyId, job]));
+
+  function openNew() {
+    setEditing(null);
+    setForm(emptyForm());
+    setModal(true);
+  }
+
+  function openEdit(j: Journey) {
+    setEditing(j.id);
+    setForm({
+      label: j.label,
+      trainNumber: j.trainNumber,
+      trainName: j.trainName,
+      from: j.from,
+      to: j.to,
+      journeyDate: j.journeyDate,
+      originDepartureDate: j.originDepartureDate ?? "",
+      originDepartureTime: j.originDepartureTime ?? "",
+      boardingStation: j.boardingStation ?? "",
+      boardingDate: j.boardingDate ?? "",
+      originDateConfirmed: j.originDateConfirmed,
+      travelClass: j.travelClass,
+      passengers: [...j.passengers],
+      automaticMode: j.automaticMode,
+      leadTimeMinutes: j.leadTimeMinutes,
+    });
+    setModal(true);
+  }
+
+  function addPassenger() {
+    setForm((f) => ({
+      ...f,
+      passengers: [
+        ...f.passengers,
+        { id: uid(), name: "", age: 18, gender: "Male", berth: "No preference" },
+      ],
+    }));
+  }
+
+  function updatePassenger(id: string, patch: Partial<Passenger>) {
+    setForm((f) => ({
+      ...f,
+      passengers: f.passengers.map((p) => (p.id === id ? { ...p, ...patch } : p)),
+    }));
+  }
+
+  function removePassenger(id: string) {
+    setForm((f) => ({ ...f, passengers: f.passengers.filter((p) => p.id !== id) }));
+  }
+
+  async function saveForm() {
+    if (
+      !form.trainNumber.trim() ||
+      !form.trainName.trim() ||
+      !form.from.trim() ||
+      !form.to.trim() ||
+      !form.journeyDate
+    ) {
+      setNotice("Complete all required journey fields.");
+      return;
+    }
+    if (form.from.trim().toUpperCase() === form.to.trim().toUpperCase()) {
+      setNotice("From and To stations must be different.");
+      return;
+    }
+    if (form.passengers.some((p) => !p.name.trim() || p.age < 1 || p.age > 120)) {
+      setNotice("Check passenger names and ages.");
+      return;
+    }
+
+    const existing = editing ? journeys.find((j) => j.id === editing) : undefined;
+    const payload = normalizeJourney({
+      ...form,
+      id: editing ?? uid(),
+      originDepartureDate: form.originDepartureDate?.trim() || null,
+      originDepartureTime: form.originDepartureTime?.trim() || null,
+      boardingStation: form.boardingStation?.trim() || null,
+      boardingDate: form.boardingDate?.trim() || null,
+      createdAt: existing?.createdAt ?? Date.now(),
+    });
+
+    try {
+      const next = await saveJourneyNative(payload);
+      setSnapshot(next);
+      setSelected(payload.id);
+      setModal(false);
+      setNotice(
+        payload.automaticMode
+          ? "Journey & automatic schedule saved."
+          : "Journey saved on this device."
+      );
+    } catch (err) {
+      setNotice(String(err));
+    }
+  }
+
+  async function deleteJourney(id: string) {
+    try {
+      const next = await deleteJourneyNative(id);
+      setSnapshot(next);
+      if (selected === id) {
+        setSelected(next.journeys[0]?.id ?? null);
+      }
+      setNotice("Journey deleted.");
+    } catch (err) {
+      setNotice(String(err));
+    }
+  }
+
+  async function toggleAutomaticMode(j: Journey) {
+    try {
+      const updated = normalizeJourney({ ...j, automaticMode: !j.automaticMode });
+      const next = await saveJourneyNative(updated);
+      setSnapshot(next);
+      setNotice(
+        updated.automaticMode
+          ? `Automatic mode enabled for ${j.trainNumber}.`
+          : `Automatic mode disabled for ${j.trainNumber}.`
+      );
+    } catch (err) {
+      setNotice(String(err));
+    }
+  }
+
+  async function togglePauseAll() {
+    try {
+      const next = await setSchedulerPausedNative(!snapshot.paused);
+      setSnapshot(next);
+      setNotice(next.paused ? "All automations paused." : "Automations resumed.");
+    } catch (err) {
+      setNotice(String(err));
+    }
+  }
+
+  async function cancelJob(jobId: string) {
+    try {
+      const next = await cancelScheduleJobNative(jobId);
+      setSnapshot(next);
+      setNotice("Scheduled job cancelled.");
+    } catch (err) {
+      setNotice(String(err));
+    }
+  }
+
+  async function completeJob(jobId: string) {
+    try {
+      const next = await completeScheduleJobNative(jobId);
+      setSnapshot(next);
+      setNotice("Marked as completed.");
+    } catch (err) {
+      setNotice(String(err));
+    }
+  }
+
+  async function runLatePrep(jobId: string) {
+    try {
+      const next = await runLatePreparationNative(jobId);
+      setSnapshot(next);
+      setNotice("Late preparation triggered.");
+    } catch (err) {
+      setNotice(String(err));
+    }
+  }
+
+  async function toggleAutostart() {
+    try {
+      const enabled = await setAutostartEnabledNative(!snapshot.autostartEnabled);
+      setSnapshot((s) => ({ ...s, autostartEnabled: enabled }));
+      setNotice(enabled ? "Windows startup enabled." : "Windows startup disabled.");
+    } catch (err) {
+      setNotice(`Startup setting error: ${String(err)}`);
+    }
+  }
+
+  function copy(text: string) {
+    navigator.clipboard
+      ?.writeText(text)
+      .then(() => setNotice("Copied to clipboard."))
+      .catch(() => setNotice("Clipboard access unavailable."));
+  }
+
+  const modalPreview = form.journeyDate
+    ? computeIstOpeningPreview(
+        normalizeJourney({
+          ...form,
+          id: editing ?? "preview",
+          trainNumber: form.trainNumber || "00000",
+          trainName: form.trainName || "Train",
+          from: form.from || "SRC",
+          to: form.to || "DST",
+          createdAt: Date.now(),
+        })
+      )
+    : null;
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <div className="brand-mark">T</div>
+          <div>
+            <b>
+              TATKAL<span>X</span>
+            </b>
+            <small>JOURNEY COMPANION</small>
+          </div>
+        </div>
+        <div className="workspace-label">WORKSPACE</div>
+        <nav>
+          {(
+            [
+              ["overview", "◫", "Overview"],
+              ["journeys", "↗", "My journeys"],
+              ["automation", "⚡", "Automation"],
+              ["passengers", "♙", "Passengers"],
+              ["readiness", "◷", "Readiness"],
+            ] as const
+          ).map(([id, icon, label]) => (
+            <button
+              key={id}
+              className={`nav-item ${tab === id ? "active" : ""}`}
+              onClick={() => setTab(id)}
+            >
+              <span>{icon}</span>
+              {label}
+              {id === "journeys" && <i>{journeys.length}</i>}
+              {id === "automation" && scheduledCount > 0 && <i>{scheduledCount}</i>}
+            </button>
+          ))}
+        </nav>
+        <div className="sidebar-bottom">
+          <div className="safe-card">
+            <div className="safe-icon">⌑</div>
+            <b>Your data stays local</b>
+            <p>{snapshot.protectionMode}</p>
+          </div>
+          <div className="version">
+            TATKALX · EARLY ACCESS <span>v0.1.0</span>
+          </div>
+        </div>
+      </aside>
+
+      <main className="main">
+        <header className="topbar">
+          <div className="crumb">
+            Workspace <span>/</span> {tab[0].toUpperCase() + tab.slice(1)}
+          </div>
+          <div className="top-actions">
+            <div className="status-pill">
+              <span className={`green-dot ${snapshot.paused ? "paused" : ""}`} />
+              {snapshot.paused
+                ? "Automation paused"
+                : scheduledCount > 0
+                  ? `${scheduledCount} schedule${scheduledCount === 1 ? "" : "s"} active`
+                  : "Local app ready"}
+            </div>
+            {isTauriRuntime() && (
+              <div className="window-controls">
+                <button className="ghost-btn" onClick={() => void hideMainWindowNative()}>
+                  Hide
+                </button>
+                <button className="ghost-btn danger" onClick={() => void quitAppNative()}>
+                  Quit
+                </button>
+              </div>
+            )}
+            <div className="avatar">R</div>
+          </div>
+        </header>
+
+        <div className="content">
+          <div className="page-heading">
+            <div>
+              <div className="eyebrow">YOUR RAIL JOURNEY, PREPARED</div>
+              <h1>
+                {tab === "overview"
+                  ? "Good morning."
+                  : tab === "journeys"
+                    ? "Your journeys"
+                    : tab === "automation"
+                      ? "Automation scheduler"
+                      : tab === "passengers"
+                        ? "Passenger profiles"
+                        : "Booking readiness"}
+              </h1>
+              <p>
+                {tab === "overview"
+                  ? "Everything you need, organised before the booking window opens."
+                  : tab === "journeys"
+                    ? "Manage saved journeys and booking preferences."
+                    : tab === "automation"
+                      ? "Native Rust scheduler in IST. Login, CAPTCHA, OTP, and payment remain yours."
+                      : tab === "passengers"
+                        ? "Passenger details saved across your journey presets."
+                        : "A quick check to make sure you're ready when booking opens."}
+              </p>
+            </div>
+            {tab !== "passengers" && tab !== "automation" && (
+              <button className="primary-btn" onClick={openNew}>
+                ＋ <span>New journey</span>
+              </button>
+            )}
+            {tab === "automation" && (
+              <div className="automation-head-actions">
+                <button
+                  className={snapshot.paused ? "primary-btn" : "secondary-btn"}
+                  onClick={() => void togglePauseAll()}
+                >
+                  {snapshot.paused ? "▶ Resume All" : "⏸ Pause All"}
+                </button>
+                <button
+                  className="secondary-btn"
+                  onClick={() => void openOfficialIrctcNowNative()}
+                >
+                  Open IRCTC ↗
+                </button>
+              </div>
+            )}
+          </div>
+
+          {tab === "overview" && (
+            <>
+              <section className="hero-card">
+                <div className="hero-glow" />
+                <div className="hero-copy">
+                  <div className="hero-tag">
+                    <span className="pulse-dot" /> NEXT BOOKING WINDOW ·{" "}
+                    {activePreview
+                      ? activePreview.precision === "confirmed"
+                        ? "CONFIRMED IST"
+                        : "ESTIMATED IST"
+                      : "IST"}
+                  </div>
+                  <h2>{active ? countdown(target, now) : "Your next journey starts here"}</h2>
+                  <p>
+                    {active && activePreview
+                      ? `Opens ${activePreview.openingTimeIstLabel} (${openingLabel}) · Source date: ${fmtDate(activePreview.sourceDate)}`
+                      : "Create a journey preset to see its Tatkal opening countdown."}
+                  </p>
+                  <div className="hero-meta">
+                    <span>◷ {active?.travelClass ?? "No class selected"}</span>
+                    <span>⌁ {active ? `${active.from} → ${active.to}` : "No route selected"}</span>
+                    {active && (
+                      <span>
+                        ⚡ {active.automaticMode ? `Auto (${active.leadTimeMinutes}m lead)` : "Manual"}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div className="hero-orbit">
+                  <div className="orbit-ring" />
+                  <div className="train-glyph">➜</div>
+                  <small>BE READY</small>
+                </div>
+              </section>
+
+              <section className="stats-grid">
+                <Stat
+                  label="SAVED JOURNEYS"
+                  value={String(journeys.length).padStart(2, "0")}
+                  icon="↗"
+                  note="Your travel presets"
+                />
+                <Stat
+                  label="PASSENGER PROFILES"
+                  value={String(passengerCount).padStart(2, "0")}
+                  icon="♙"
+                  note="Across all journeys"
+                />
+                <Stat
+                  label="BOOKING CHECKLIST"
+                  value={`${readiness}/4`}
+                  icon="✓"
+                  note="Readiness items checked"
+                />
+              </section>
+
+              <div className="section-row">
+                <div>
+                  <h3>Priority journey</h3>
+                  <p>Your next planned Tatkal booking</p>
+                </div>
+                <button className="text-btn" onClick={() => setTab("journeys")}>
+                  View all journeys ↗
+                </button>
+              </div>
+              {active ? (
+                <JourneyCard
+                  journey={active}
+                  job={jobByJourney.get(active.id)}
+                  onEdit={() => openEdit(active)}
+                  onDelete={() => void deleteJourney(active.id)}
+                  onCopy={copy}
+                  onToggleAuto={() => void toggleAutomaticMode(active)}
+                />
+              ) : (
+                <div className="empty-card">
+                  <div className="empty-icon">＋</div>
+                  <h3>No journeys saved yet</h3>
+                  <p>Add your first journey to start preparing.</p>
+                  <button className="primary-btn" onClick={openNew}>
+                    Create journey
+                  </button>
+                </div>
+              )}
+
+              <div className="section-row checklist-head">
+                <div>
+                  <h3>Pre-booking checklist</h3>
+                  <p>Small checks that prevent avoidable mistakes</p>
+                </div>
+                <span className="count-label">{readiness} OF 4 COMPLETE</span>
+              </div>
+              <div className="checklist">
+                {[
+                  "Journey details verified",
+                  "Passenger names and ages checked",
+                  "IRCTC account access ready",
+                  "UPI app available and working",
+                ].map((x, i) => (
+                  <label className="check-row" key={x}>
+                    <input
+                      type="checkbox"
+                      checked={check[i]}
+                      onChange={(e) =>
+                        setCheck((a) => a.map((v, k) => (k === i ? e.target.checked : v)))
+                      }
+                    />
+                    <span className="fake-check">{check[i] ? "✓" : ""}</span>
+                    <span>{x}</span>
+                    <small>{i < 2 ? "JOURNEY" : "BOOKING"}</small>
+                  </label>
+                ))}
+              </div>
+            </>
+          )}
+
+          {tab === "journeys" && (
+            <div className="journey-list">
+              {journeys.length ? (
+                journeys.map((j) => (
+                  <JourneyCard
+                    key={j.id}
+                    journey={j}
+                    job={jobByJourney.get(j.id)}
+                    onEdit={() => openEdit(j)}
+                    onDelete={() => void deleteJourney(j.id)}
+                    onCopy={copy}
+                    onToggleAuto={() => void toggleAutomaticMode(j)}
+                  />
+                ))
+              ) : (
+                <div className="empty-card">
+                  <h3>No saved journeys</h3>
+                  <p>Create a reusable journey preset.</p>
+                  <button className="primary-btn" onClick={openNew}>
+                    ＋ New journey
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {tab === "automation" && (
+            <div className="automation-wrap">
+              <section className="master-card">
+                <div>
+                  <div className="eyebrow">MASTER SCHEDULER</div>
+                  <h3>
+                    {snapshot.paused
+                      ? "Paused — no jobs will trigger"
+                      : scheduledCount > 0
+                        ? `Active — ${scheduledCount} job${scheduledCount === 1 ? "" : "s"} armed`
+                        : "Idle — enable Automatic Mode on a journey"}
+                  </h3>
+                  <p>
+                    Runs in native Rust (`Asia/Kolkata`). At trigger time, TatkalX notifies you,
+                    brings this window forward, and opens{" "}
+                    <code>irctc.co.in/nget/train-search</code>.
+                  </p>
+                </div>
+                {isTauriRuntime() && (
+                  <label className="autostart-toggle">
+                    <input
+                      type="checkbox"
+                      checked={snapshot.autostartEnabled}
+                      onChange={() => void toggleAutostart()}
+                    />
+                    <span>Launch on Windows startup</span>
+                  </label>
+                )}
+              </section>
+
+              <div className="uncertainty-banner">
+                <b>Reliability notice:</b> Windows sleep, shutdown, hibernation, network loss, or
+                quitting TatkalX will prevent a scheduled trigger. Closing the window hides it to
+                the system tray while schedules are active; use <b>Quit</b> to exit completely.
+              </div>
+
+              <div className="section-row">
+                <div>
+                  <h3>Scheduled journeys</h3>
+                  <p>IST opening time, source date, and confirmation status</p>
+                </div>
+                <button className="text-btn" onClick={openNew}>
+                  ＋ New journey
+                </button>
+              </div>
+
+              {journeys.length === 0 ? (
+                <div className="empty-card">
+                  <h3>No journeys configured</h3>
+                  <p>Create a journey and enable Automatic Mode to arm the scheduler.</p>
+                  <button className="primary-btn" onClick={openNew}>
+                    Create journey
+                  </button>
+                </div>
+              ) : (
+                <div className="schedule-grid">
+                  {journeys.map((j) => {
+                    const job = jobByJourney.get(j.id);
+                    const status: ScheduleStatus = job?.status ?? (j.automaticMode ? "scheduled" : "disabled");
+                    const precision = job?.precision ?? "estimated";
+                    return (
+                      <div className="schedule-card" key={j.id}>
+                        <div className="schedule-card-head">
+                          <div>
+                            <b>
+                              #{j.trainNumber} · {j.trainName}
+                            </b>
+                            <small>
+                              {j.from} → {j.to} · {j.travelClass} · Lead {j.leadTimeMinutes}m
+                            </small>
+                          </div>
+                          <div className="badge-row">
+                            <span className={`precision-badge ${precision}`}>
+                              {precision === "confirmed" ? "Confirmed" : "Estimated"}
+                            </span>
+                            <span className={`status-badge ${status}`}>{statusLabel(status)}</span>
+                          </div>
+                        </div>
+
+                        <div className="schedule-times">
+                          <div>
+                            <small>TRIGGER TIME (IST)</small>
+                            <strong>{job ? fmtIstIso(job.triggerTimeIst) : "—"}</strong>
+                          </div>
+                          <div>
+                            <small>TATKAL OPENING (IST)</small>
+                            <strong>{job ? fmtIstIso(job.openingTimeIst) : "—"}</strong>
+                          </div>
+                          <div>
+                            <small>SOURCE DATE USED</small>
+                            <strong>{job ? fmtDate(job.sourceDate) : fmtDate(j.journeyDate)}</strong>
+                          </div>
+                        </div>
+
+                        {job?.calculationNote && (
+                          <p className="calc-note">{job.calculationNote}</p>
+                        )}
+                        {job?.lastError && (
+                          <p className="error-note">Reason: {job.lastError}</p>
+                        )}
+
+                        <div className="schedule-actions">
+                          <button
+                            className="secondary-btn"
+                            onClick={() => void toggleAutomaticMode(j)}
+                          >
+                            {j.automaticMode ? "Disable Auto" : "Enable Auto"}
+                          </button>
+                          <button className="secondary-btn" onClick={() => openEdit(j)}>
+                            Edit
+                          </button>
+                          {job &&
+                            (status === "scheduled" ||
+                              status === "preparing" ||
+                              status === "actionNeeded") && (
+                              <button
+                                className="danger-btn"
+                                onClick={() => void cancelJob(job.id)}
+                              >
+                                Emergency Cancel
+                              </button>
+                            )}
+                          {job && status === "actionNeeded" && (
+                            <button
+                              className="primary-btn"
+                              onClick={() => void completeJob(job.id)}
+                            >
+                              Mark Completed
+                            </button>
+                          )}
+                          {job && (status === "missed" || status === "failed") && (
+                            <button
+                              className="primary-btn"
+                              onClick={() => void runLatePrep(job.id)}
+                            >
+                              Run Late Preparation
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="section-row checklist-head">
+                <div>
+                  <h3>Activity log</h3>
+                  <p>Durable audit trail of scheduler actions, skips, and errors</p>
+                </div>
+                <span className="count-label">{snapshot.activityLog.length} EVENTS</span>
+              </div>
+              <div className="activity-list">
+                {snapshot.activityLog.length === 0 ? (
+                  <div className="activity-empty">
+                    No scheduler events recorded yet. Enable Automatic Mode on a journey to begin.
+                  </div>
+                ) : (
+                  snapshot.activityLog.map((entry) => (
+                    <div className={`activity-row ${entry.level}`} key={entry.id}>
+                      <span className={`level-dot ${entry.level}`} />
+                      <div className="activity-body">
+                        <div className="activity-top">
+                          <b>{entry.action}</b>
+                          <small>{fmtIstIso(entry.timestampIst)}</small>
+                        </div>
+                        <p>{entry.message}</p>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
+
+          {tab === "passengers" && (
+            <div className="profile-grid">
+              {journeys.flatMap((j) =>
+                j.passengers.map((p) => (
+                  <div className="profile-card" key={`${j.id}-${p.id}`}>
+                    <div className="profile-avatar">
+                      {p.name.slice(0, 1).toUpperCase() || "?"}
+                    </div>
+                    <div className="profile-name">{p.name || "Unnamed passenger"}</div>
+                    <div className="muted">
+                      {p.age} years · {p.gender}
+                    </div>
+                    <div className="profile-route">
+                      {j.from} → {j.to}
+                    </div>
+                    <button className="text-btn" onClick={() => openEdit(j)}>
+                      Edit journey ↗
+                    </button>
+                  </div>
+                ))
+              )}
+              {!passengerCount && (
+                <div className="empty-card">
+                  <h3>No passenger profiles yet</h3>
+                  <p>Add passengers inside a saved journey.</p>
+                  <button className="primary-btn" onClick={openNew}>
+                    Create journey
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {tab === "readiness" && (
+            <>
+              <div className="readiness-panel">
+                <div>
+                  <div className="eyebrow">PERSONAL READINESS</div>
+                  <h2>{readiness === 4 ? "You're prepared." : "Get booking-ready."}</h2>
+                  <p>
+                    Complete these checks before the official booking window. This checklist does
+                    not log in or interact with IRCTC.
+                  </p>
+                </div>
+                <div className="readiness-score">
+                  {Math.round((readiness / 4) * 100)}
+                  <small>%</small>
+                </div>
+              </div>
+              <div className="checklist large">
+                {[
+                  "Journey details verified",
+                  "Passenger names and ages checked",
+                  "IRCTC account access ready",
+                  "UPI app available and working",
+                ].map((x, i) => (
+                  <label className="check-row" key={x}>
+                    <input
+                      type="checkbox"
+                      checked={check[i]}
+                      onChange={(e) =>
+                        setCheck((a) => a.map((v, k) => (k === i ? e.target.checked : v)))
+                      }
+                    />
+                    <span className="fake-check">{check[i] ? "✓" : ""}</span>
+                    <span>{x}</span>
+                    <small>{check[i] ? "COMPLETE" : "PENDING"}</small>
+                  </label>
+                ))}
+              </div>
+              <div className="info-note">
+                <b>About booking times</b>
+                <p>
+                  Standard Tatkal opening is generally 10:00 AM IST for AC classes and 11:00 AM IST
+                  for non-AC classes, one day before the train's originating-station departure date.
+                  Confirm the current IRCTC rules and train-specific date before relying on the
+                  countdown.
+                </p>
+              </div>
+            </>
+          )}
+        </div>
+
+        <footer>
+          <span>Made for calmer, better-prepared journeys.</span>
+          <span>Bookings and payments always remain under your control.</span>
+        </footer>
+      </main>
+
+      {modal && (
+        <div
+          className="modal-backdrop"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setModal(false);
+          }}
+        >
+          <div className="modal">
+            <div className="modal-head">
+              <div>
+                <div className="eyebrow">{editing ? "UPDATE PRESET" : "NEW PRESET"}</div>
+                <h2>{editing ? "Edit journey" : "Create a journey"}</h2>
+              </div>
+              <button className="close-btn" onClick={() => setModal(false)}>
+                ×
+              </button>
+            </div>
+            <div className="form-grid">
+              <Field label="Journey nickname">
+                <input
+                  value={form.label}
+                  placeholder="e.g. Home to college"
+                  onChange={(e) => setForm((f) => ({ ...f, label: e.target.value }))}
+                />
+              </Field>
+              <Field label="Train number *">
+                <input
+                  value={form.trainNumber}
+                  placeholder="e.g. 12301"
+                  onChange={(e) =>
+                    setForm((f) => ({
+                      ...f,
+                      trainNumber: e.target.value.replace(/\D/g, "").slice(0, 5),
+                    }))
+                  }
+                />
+              </Field>
+              <Field label="Train name *" wide>
+                <input
+                  value={form.trainName}
+                  placeholder="Train name"
+                  onChange={(e) => setForm((f) => ({ ...f, trainName: e.target.value }))}
+                />
+              </Field>
+              <Field label="From station *">
+                <input
+                  value={form.from}
+                  placeholder="Station code or name"
+                  onChange={(e) => setForm((f) => ({ ...f, from: e.target.value.toUpperCase() }))}
+                />
+              </Field>
+              <Field label="To station *">
+                <input
+                  value={form.to}
+                  placeholder="Station code or name"
+                  onChange={(e) => setForm((f) => ({ ...f, to: e.target.value.toUpperCase() }))}
+                />
+              </Field>
+              <Field label="Journey date *">
+                <input
+                  type="date"
+                  min={todayIstYmd()}
+                  value={form.journeyDate}
+                  onChange={(e) => setForm((f) => ({ ...f, journeyDate: e.target.value }))}
+                />
+              </Field>
+              <Field label="Travel class">
+                <select
+                  value={form.travelClass}
+                  onChange={(e) =>
+                    setForm((f) => ({ ...f, travelClass: e.target.value as TravelClass }))
+                  }
+                >
+                  {classes.map((c) => (
+                    <option key={c}>{c}</option>
+                  ))}
+                </select>
+              </Field>
+              <Field label="Originating station departure date">
+                <input
+                  type="date"
+                  value={form.originDepartureDate ?? ""}
+                  onChange={(e) =>
+                    setForm((f) => ({ ...f, originDepartureDate: e.target.value }))
+                  }
+                />
+              </Field>
+              <Field label="Originating departure time (IST)">
+                <input
+                  type="time"
+                  value={form.originDepartureTime ?? ""}
+                  onChange={(e) =>
+                    setForm((f) => ({ ...f, originDepartureTime: e.target.value }))
+                  }
+                />
+              </Field>
+              <Field label="Boarding station (if different)">
+                <input
+                  value={form.boardingStation ?? ""}
+                  placeholder="Optional boarding code"
+                  onChange={(e) =>
+                    setForm((f) => ({ ...f, boardingStation: e.target.value.toUpperCase() }))
+                  }
+                />
+              </Field>
+              <Field label="Boarding date (if different)">
+                <input
+                  type="date"
+                  value={form.boardingDate ?? ""}
+                  onChange={(e) => setForm((f) => ({ ...f, boardingDate: e.target.value }))}
+                />
+              </Field>
+              <Field label="Preparation lead time">
+                <select
+                  value={form.leadTimeMinutes}
+                  onChange={(e) =>
+                    setForm((f) => ({ ...f, leadTimeMinutes: Number(e.target.value) }))
+                  }
+                >
+                  {leadTimes.map((m) => (
+                    <option key={m} value={m}>
+                      {m === 0 ? "At opening (0 min)" : `${m} min before opening`}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <div className="field toggle-field">
+                <span>Automation & confirmation</span>
+                <label className="inline-check">
+                  <input
+                    type="checkbox"
+                    checked={form.originDateConfirmed}
+                    onChange={(e) =>
+                      setForm((f) => ({ ...f, originDateConfirmed: e.target.checked }))
+                    }
+                  />
+                  <span>Originating date confirmed</span>
+                </label>
+                <label className="inline-check">
+                  <input
+                    type="checkbox"
+                    checked={form.automaticMode}
+                    onChange={(e) =>
+                      setForm((f) => ({ ...f, automaticMode: e.target.checked }))
+                    }
+                  />
+                  <span>Enable Automatic Mode</span>
+                </label>
+              </div>
+            </div>
+
+            {modalPreview && (
+              <div className="modal-preview">
+                <b>
+                  {modalPreview.precision === "confirmed" ? "Confirmed" : "Estimated"} IST
+                  Schedule:
+                </b>{" "}
+                Triggers {modalPreview.triggerTimeIstLabel} · Opens{" "}
+                {modalPreview.openingTimeIstLabel} (from {modalPreview.sourceDate})
+              </div>
+            )}
+
+            <div className="passenger-form-head">
+              <div>
+                <h3>Passengers</h3>
+                <p>Protected locally; never store passwords, OTPs, UPI PINs, or Aadhaar.</p>
+              </div>
+              <button className="secondary-btn" onClick={addPassenger}>
+                ＋ Add passenger
+              </button>
+            </div>
+            {form.passengers.map((p, i) => (
+              <div className="passenger-edit" key={p.id}>
+                <div className="passenger-index">{String(i + 1).padStart(2, "0")}</div>
+                <input
+                  aria-label="Passenger name"
+                  placeholder="Full name"
+                  value={p.name}
+                  onChange={(e) => updatePassenger(p.id, { name: e.target.value })}
+                />
+                <input
+                  aria-label="Age"
+                  type="number"
+                  min="1"
+                  max="120"
+                  value={p.age}
+                  onChange={(e) => updatePassenger(p.id, { age: Number(e.target.value) })}
+                />
+                <select
+                  aria-label="Gender"
+                  value={p.gender}
+                  onChange={(e) =>
+                    updatePassenger(p.id, { gender: e.target.value as Passenger["gender"] })
+                  }
+                >
+                  <option>Male</option>
+                  <option>Female</option>
+                  <option>Transgender</option>
+                </select>
+                <button className="remove-btn" onClick={() => removePassenger(p.id)}>
+                  ×
+                </button>
+              </div>
+            ))}
+            <div className="modal-foot">
+              <span>* Required fields</span>
+              <button className="primary-btn" onClick={() => void saveForm()}>
+                Save journey <span>→</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {notice && <div className="toast">✓ &nbsp;{notice}</div>}
+    </div>
+  );
+}
+
+function Stat({
+  label,
+  value,
+  icon,
+  note,
+}: {
+  label: string;
+  value: string;
+  icon: string;
+  note: string;
+}) {
+  return (
+    <div className="stat-card">
+      <div className="stat-top">
+        <span>{label}</span>
+        <i>{icon}</i>
+      </div>
+      <strong>{value}</strong>
+      <small>{note}</small>
+    </div>
+  );
+}
+
+function Field({
+  label,
+  children,
+  wide = false,
+}: {
+  label: string;
+  children: React.ReactNode;
+  wide?: boolean;
+}) {
+  return (
+    <label className={`field ${wide ? "wide" : ""}`}>
+      <span>{label}</span>
+      {children}
+    </label>
+  );
+}
+
+function JourneyCard({
+  journey: j,
+  job,
+  onEdit,
+  onDelete,
+  onCopy,
+  onToggleAuto,
+}: {
+  journey: Journey;
+  job?: ScheduleJob;
+  onEdit: () => void;
+  onDelete: () => void;
+  onCopy: (s: string) => void;
+  onToggleAuto: () => void;
+}) {
+  const preview = computeIstOpeningPreview(j);
+  const status = job?.status ?? (j.automaticMode ? "scheduled" : "disabled");
+  return (
+    <div className="journey-card">
+      <div className="journey-card-top">
+        <div className="train-badge">↗</div>
+        <div className="train-title">
+          <b>{j.trainName}</b>
+          <small>
+            #{j.trainNumber} · {j.travelClass} · {j.label || "Saved journey"}
+          </small>
+        </div>
+        <div className="journey-actions">
+          <span className={`status-badge ${status}`}>{statusLabel(status)}</span>
+          <button onClick={onToggleAuto}>{j.automaticMode ? "Auto: On" : "Auto: Off"}</button>
+          <button onClick={onEdit}>Edit</button>
+          <button
+            className="danger-text"
+            onClick={() => {
+              if (confirm("Delete this saved journey?")) onDelete();
+            }}
+          >
+            Delete
+          </button>
+        </div>
+      </div>
+      <div className="route-line">
+        <div>
+          <small>FROM</small>
+          <b>{j.from}</b>
+        </div>
+        <div className="route-track">
+          <span />
+          <i>➜</i>
+          <span />
+        </div>
+        <div className="route-dest">
+          <small>TO</small>
+          <b>{j.to}</b>
+        </div>
+      </div>
+      <div className="journey-bottom">
+        <span>▣ {fmtDate(j.journeyDate)}</span>
+        <span>
+          ♙ {j.passengers.length} passenger{j.passengers.length === 1 ? "" : "s"}
+        </span>
+        <span>◷ {preview ? preview.openingTimeIstLabel : "—"}</span>
+        <button
+          onClick={() =>
+            onCopy(
+              `${j.trainNumber} ${j.trainName}\n${j.from} to ${j.to}\n${j.journeyDate}\nClass: ${j.travelClass}\n${j.passengers.map((p) => `${p.name}, ${p.age}, ${p.gender}`).join("\n")}`
+            )
+          }
+        >
+          Copy details ↗
+        </button>
+      </div>
+    </div>
+  );
+}
