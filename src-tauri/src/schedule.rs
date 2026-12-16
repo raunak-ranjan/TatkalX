@@ -64,6 +64,12 @@ pub struct ScheduleJob {
 pub enum ScheduleError {
     #[error("Invalid journey: {0}")]
     InvalidJourney(#[from] JourneyError),
+    #[error("Ordinary Tatkal booking is not supported for class {class_code}.")]
+    UnsupportedTatkalClass { class_code: String },
+    #[error(
+        "Confirmed originating-station departure date is required before enabling Automatic Mode."
+    )]
+    OriginDateConfirmationRequired,
     #[error("Failed to resolve IST date/time for {date} {time}")]
     TimezoneResolutionFailed { date: String, time: String },
     #[error("Date arithmetic overflow")]
@@ -76,6 +82,12 @@ pub fn ist_now() -> DateTime<Tz> {
 
 pub fn calculate_tatkal_opening(journey: &Journey) -> Result<OpeningCalculation, ScheduleError> {
     validate_journey(journey)?;
+
+    if !journey.travel_class.supports_tatkal() {
+        return Err(ScheduleError::UnsupportedTatkalClass {
+            class_code: journey.travel_class.code().to_string(),
+        });
+    }
 
     let origin_date = parse_optional_date(&journey.origin_departure_date)
         .map_err(|_| JourneyError::InvalidOriginDate)?;
@@ -147,8 +159,36 @@ pub fn build_schedule_job(
     journey: &Journey,
     now_ist: DateTime<Tz>,
 ) -> Result<ScheduleJob, ScheduleError> {
-    let calc = calculate_tatkal_opening(journey)?;
+    validate_journey(journey)?;
     let now_ms = now_ist.timestamp_millis();
+
+    if !journey.automatic_mode && !journey.travel_class.supports_tatkal() {
+        return Ok(ScheduleJob {
+            id: format!("job-{}", journey.id),
+            journey_id: journey.id.clone(),
+            idempotency_key: format!("{}:unsupported", journey.id),
+            status: ScheduleStatus::Disabled,
+            opening_time_ist: String::new(),
+            trigger_time_ist: String::new(),
+            opening_timestamp_ms: 0,
+            trigger_timestamp_ms: 0,
+            source_date: journey.origin_departure_date.clone().unwrap_or_default(),
+            precision: CalculationPrecision::Estimated,
+            calculation_note: format!(
+                "Ordinary Tatkal scheduling is not supported for class {}.",
+                journey.travel_class.code()
+            ),
+            lead_time_minutes: journey.lead_time_minutes,
+            last_error: None,
+            triggered_at: None,
+            updated_at: now_ms,
+        });
+    }
+
+    let calc = calculate_tatkal_opening(journey)?;
+    if journey.automatic_mode && calc.precision != CalculationPrecision::Confirmed {
+        return Err(ScheduleError::OriginDateConfirmationRequired);
+    }
 
     let status = if !journey.automatic_mode {
         ScheduleStatus::Disabled
@@ -257,13 +297,148 @@ mod tests {
 
     #[test]
     fn handles_month_and_year_boundary_in_ist() {
-        let mut j = base_journey(TravelClass::FirstAc);
+        let mut j = base_journey(TravelClass::SecondAc);
         j.journey_date = "2027-01-01".to_string();
         j.origin_departure_date = Some("2027-01-01".to_string());
         j.origin_date_confirmed = true;
 
         let calc = calculate_tatkal_opening(&j).expect("calculation should succeed");
         assert_eq!(calc.opening_time_ist, "2026-12-31T10:00:00+05:30");
+
+        let mut j_month = base_journey(TravelClass::ThirdAc);
+        j_month.journey_date = "2026-05-01".to_string();
+        j_month.origin_departure_date = Some("2026-05-01".to_string());
+        j_month.origin_date_confirmed = true;
+        let calc_month = calculate_tatkal_opening(&j_month).expect("month boundary");
+        assert_eq!(calc_month.opening_time_ist, "2026-04-30T10:00:00+05:30");
+    }
+
+    #[test]
+    fn handles_leap_year_boundary_in_ist() {
+        let mut j = base_journey(TravelClass::ThirdAcEconomy);
+        j.journey_date = "2028-03-01".to_string();
+        j.origin_departure_date = Some("2028-03-01".to_string());
+        j.origin_date_confirmed = true;
+
+        let calc = calculate_tatkal_opening(&j).expect("leap year calculation");
+        assert_eq!(calc.opening_time_ist, "2028-02-29T10:00:00+05:30");
+    }
+
+    #[test]
+    fn intermediate_boarding_uses_origin_departure_date_not_boarding_date() {
+        let mut j = base_journey(TravelClass::ThirdAc);
+        j.from = "HWH".to_string();
+        j.to = "NDLS".to_string();
+        j.boarding_station = Some("MGS".to_string());
+        j.origin_departure_date = Some("2026-12-20".to_string());
+        j.boarding_date = Some("2026-12-21".to_string());
+        j.journey_date = "2026-12-21".to_string();
+        j.origin_date_confirmed = true;
+
+        let calc = calculate_tatkal_opening(&j).expect("intermediate boarding calc");
+        assert_eq!(calc.source_date, "2026-12-20");
+        assert_eq!(calc.opening_time_ist, "2026-12-19T10:00:00+05:30");
+        assert_eq!(calc.precision, CalculationPrecision::Confirmed);
+    }
+
+    #[test]
+    fn rejects_1a_and_ec_ordinary_tatkal_scheduling() {
+        for (class, code) in [
+            (TravelClass::FirstAc, "1A"),
+            (TravelClass::ExecutiveClass, "EC"),
+        ] {
+            let j_auto = base_journey(class);
+            assert_eq!(
+                calculate_tatkal_opening(&j_auto),
+                Err(ScheduleError::InvalidJourney(
+                    JourneyError::UnsupportedTatkalClass {
+                        class_code: code.to_string()
+                    }
+                ))
+            );
+
+            let mut j_manual = base_journey(class);
+            j_manual.automatic_mode = false;
+            assert_eq!(
+                calculate_tatkal_opening(&j_manual),
+                Err(ScheduleError::UnsupportedTatkalClass {
+                    class_code: code.to_string()
+                })
+            );
+            let manual_job = build_schedule_job(&j_manual, ist_now()).expect("manual job allowed");
+            assert_eq!(manual_job.status, ScheduleStatus::Disabled);
+        }
+    }
+
+    #[test]
+    fn validates_all_supported_ac_and_non_ac_tatkal_classes() {
+        for class in [
+            TravelClass::SecondAc,
+            TravelClass::ThirdAc,
+            TravelClass::ThirdAcEconomy,
+            TravelClass::ChairCar,
+        ] {
+            let calc = calculate_tatkal_opening(&base_journey(class)).expect("AC class");
+            assert_eq!(calc.opening_time_ist, "2026-12-19T10:00:00+05:30");
+        }
+        for class in [
+            TravelClass::Sleeper,
+            TravelClass::FirstClass,
+            TravelClass::SecondSitting,
+        ] {
+            let calc = calculate_tatkal_opening(&base_journey(class)).expect("Non-AC class");
+            assert_eq!(calc.opening_time_ist, "2026-12-19T11:00:00+05:30");
+        }
+    }
+
+    #[test]
+    fn ist_calculation_is_unaffected_by_us_or_eu_dst_dates() {
+        // 2026-03-08 (US DST spring-forward) and 2026-11-01 (US DST fall-back)
+        for (origin, expected_opening, expected_utc) in [
+            (
+                "2026-03-09",
+                "2026-03-08T10:00:00+05:30",
+                "2026-03-08T04:30:00Z",
+            ),
+            (
+                "2026-11-02",
+                "2026-11-01T10:00:00+05:30",
+                "2026-11-01T04:30:00Z",
+            ),
+        ] {
+            let mut j = base_journey(TravelClass::ThirdAc);
+            j.origin_departure_date = Some(origin.to_string());
+            j.origin_date_confirmed = true;
+            let calc = calculate_tatkal_opening(&j).expect("dst-independent IST");
+            assert_eq!(calc.opening_time_ist, expected_opening);
+            let utc_ms = chrono::DateTime::parse_from_rfc3339(expected_utc)
+                .expect("valid utc")
+                .timestamp_millis();
+            assert_eq!(calc.opening_timestamp_ms, utc_ms);
+        }
+    }
+
+    #[test]
+    fn missing_or_unconfirmed_origin_date_cannot_arm_automatic_mode() {
+        let mut missing = base_journey(TravelClass::ThirdAc);
+        missing.origin_departure_date = None;
+        missing.origin_date_confirmed = false;
+        missing.automatic_mode = true;
+        let calc = calculate_tatkal_opening(&missing).expect("estimate allowed");
+        assert_eq!(calc.precision, CalculationPrecision::Estimated);
+        assert_eq!(
+            build_schedule_job(&missing, ist_now()),
+            Err(ScheduleError::OriginDateConfirmationRequired)
+        );
+
+        let mut unconfirmed = base_journey(TravelClass::ThirdAc);
+        unconfirmed.origin_departure_date = Some("2026-12-20".to_string());
+        unconfirmed.origin_date_confirmed = false;
+        unconfirmed.automatic_mode = true;
+        assert_eq!(
+            build_schedule_job(&unconfirmed, ist_now()),
+            Err(ScheduleError::OriginDateConfirmationRequired)
+        );
     }
 
     #[test]

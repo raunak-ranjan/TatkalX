@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import {
+  UNSUPPORTED_TATKAL_CLASSES,
   cancelScheduleJobNative,
   completeScheduleJobNative,
   computeIstOpeningPreview,
@@ -26,7 +27,7 @@ import type {
 } from "./types";
 
 const uid = () => crypto.randomUUID();
-const classes: TravelClass[] = ["1A", "2A", "3A", "3E", "CC", "SL", "2S"];
+const classes: TravelClass[] = ["1A", "FC", "EC", "2A", "3A", "3E", "CC", "SL", "2S"];
 const leadTimes = [0, 5, 10, 15, 30];
 
 type JourneyForm = Omit<Journey, "id" | "createdAt">;
@@ -181,7 +182,7 @@ export default function App() {
   const passengerCount = journeys.reduce((n, j) => n + j.passengers.length, 0);
   const readiness = check.filter(Boolean).length;
   const openingLabel = active
-    ? active.travelClass === "SL" || active.travelClass === "2S"
+    ? active.travelClass === "SL" || active.travelClass === "FC" || active.travelClass === "2S"
       ? "11:00 AM IST · Non-AC"
       : "10:00 AM IST · AC"
     : "—";
@@ -220,6 +221,10 @@ export default function App() {
   }
 
   function addPassenger() {
+    if (form.passengers.length >= 4) {
+      setNotice("Maximum 4 passengers are allowed per Tatkal PNR.");
+      return;
+    }
     setForm((f) => ({
       ...f,
       passengers: [
@@ -242,21 +247,51 @@ export default function App() {
 
   async function saveForm() {
     if (
-      !form.trainNumber.trim() ||
+      !/^\d{5}$/.test(form.trainNumber.trim()) ||
       !form.trainName.trim() ||
       !form.from.trim() ||
       !form.to.trim() ||
       !form.journeyDate
     ) {
-      setNotice("Complete all required journey fields.");
+      setNotice("Enter a valid 5-digit train number and all required journey fields.");
       return;
     }
     if (form.from.trim().toUpperCase() === form.to.trim().toUpperCase()) {
       setNotice("From and To stations must be different.");
       return;
     }
+    if (
+      form.boardingStation?.trim() &&
+      form.boardingStation.trim().toUpperCase() === form.to.trim().toUpperCase()
+    ) {
+      setNotice("Boarding station cannot be the destination station.");
+      return;
+    }
+    if (
+      form.originDepartureDate?.trim() &&
+      form.boardingDate?.trim() &&
+      form.boardingDate.trim() < form.originDepartureDate.trim()
+    ) {
+      setNotice("Boarding date cannot precede the train's originating departure date.");
+      return;
+    }
+    if (form.passengers.length > 4) {
+      setNotice("Maximum 4 passengers are allowed per Tatkal PNR.");
+      return;
+    }
     if (form.passengers.some((p) => !p.name.trim() || p.age < 1 || p.age > 120)) {
       setNotice("Check passenger names and ages.");
+      return;
+    }
+    if (form.automaticMode && UNSUPPORTED_TATKAL_CLASSES.has(form.travelClass)) {
+      setNotice(`Ordinary Tatkal booking is not supported for class ${form.travelClass}.`);
+      return;
+    }
+    if (
+      form.automaticMode &&
+      (!form.originDepartureDate?.trim() || !form.originDateConfirmed)
+    ) {
+      setNotice("Enter and confirm the originating departure date before enabling Automatic Mode.");
       return;
     }
 
@@ -300,6 +335,17 @@ export default function App() {
   }
 
   async function toggleAutomaticMode(j: Journey) {
+    if (!j.automaticMode) {
+      if (UNSUPPORTED_TATKAL_CLASSES.has(j.travelClass)) {
+        setNotice(`Ordinary Tatkal booking is not supported for class ${j.travelClass}.`);
+        return;
+      }
+      if (!j.originDepartureDate?.trim() || !j.originDateConfirmed) {
+        setNotice("Confirm the originating departure date first before enabling Automatic Mode.");
+        openEdit(j);
+        return;
+      }
+    }
     try {
       const updated = normalizeJourney({ ...j, automaticMode: !j.automaticMode });
       const next = await saveJourneyNative(updated);
@@ -991,7 +1037,9 @@ export default function App() {
                   }
                 >
                   {classes.map((c) => (
-                    <option key={c}>{c}</option>
+                    <option key={c} value={c}>
+                      {UNSUPPORTED_TATKAL_CLASSES.has(c) ? `${c} (No ordinary Tatkal)` : c}
+                    </option>
                   ))}
                 </select>
               </Field>
@@ -1068,15 +1116,22 @@ export default function App() {
               </div>
             </div>
 
-            {modalPreview && (
+            {UNSUPPORTED_TATKAL_CLASSES.has(form.travelClass) ? (
               <div className="modal-preview">
-                <b>
-                  {modalPreview.precision === "confirmed" ? "Confirmed" : "Estimated"} IST
-                  Schedule:
-                </b>{" "}
-                Triggers {modalPreview.triggerTimeIstLabel} · Opens{" "}
-                {modalPreview.openingTimeIstLabel} (from {modalPreview.sourceDate})
+                <b>Class {form.travelClass}:</b> Ordinary Tatkal scheduling is not supported for{" "}
+                {form.travelClass} under official IRCTC Tatkal FAQ rules.
               </div>
+            ) : (
+              modalPreview && (
+                <div className="modal-preview">
+                  <b>
+                    {modalPreview.precision === "confirmed" ? "Confirmed" : "Estimated"} IST
+                    Schedule:
+                  </b>{" "}
+                  Triggers {modalPreview.triggerTimeIstLabel} · Opens{" "}
+                  {modalPreview.openingTimeIstLabel} (from {modalPreview.sourceDate})
+                </div>
+              )
             )}
 
             <div className="passenger-form-head">

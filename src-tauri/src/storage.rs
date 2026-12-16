@@ -119,12 +119,43 @@ impl Storage {
     }
 
     pub fn upsert_journey(&self, journey: &Journey) -> Result<(), StorageError> {
+        let (passengers_protected, travel_class_json) = Self::prepare_journey_payload(journey)?;
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        Self::upsert_journey_on_conn(&conn, journey, &passengers_protected, &travel_class_json)
+    }
+
+    pub fn upsert_journey_and_schedule_tx(
+        &self,
+        journey: &Journey,
+        job: &ScheduleJob,
+    ) -> Result<(), StorageError> {
+        // Validate and encrypt before opening the SQLite transaction.
+        let (passengers_protected, travel_class_json) = Self::prepare_journey_payload(journey)?;
+        let status_str = serde_json::to_string(&job.status)?;
+        let precision_str = serde_json::to_string(&job.precision)?;
+
+        let mut conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        Self::upsert_journey_on_conn(&tx, journey, &passengers_protected, &travel_class_json)?;
+        Self::upsert_schedule_job_on_conn(&tx, job, &status_str, &precision_str)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn prepare_journey_payload(journey: &Journey) -> Result<(String, String), StorageError> {
         validate_journey(journey)?;
         let passengers_json = serde_json::to_string(&journey.passengers)?;
         let passengers_protected = protect_string(&passengers_json)?;
         let travel_class_json = serde_json::to_string(&journey.travel_class)?;
+        Ok((passengers_protected, travel_class_json))
+    }
 
-        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+    fn upsert_journey_on_conn(
+        conn: &Connection,
+        journey: &Journey,
+        passengers_protected: &str,
+        travel_class_json: &str,
+    ) -> Result<(), StorageError> {
         conn.execute(
             "
             INSERT INTO journeys (
@@ -273,6 +304,15 @@ impl Storage {
         let status_str = serde_json::to_string(&job.status)?;
         let precision_str = serde_json::to_string(&job.precision)?;
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        Self::upsert_schedule_job_on_conn(&conn, job, &status_str, &precision_str)
+    }
+
+    fn upsert_schedule_job_on_conn(
+        conn: &Connection,
+        job: &ScheduleJob,
+        status_str: &str,
+        precision_str: &str,
+    ) -> Result<(), StorageError> {
         conn.execute(
             "
             INSERT INTO schedule_jobs (
@@ -416,6 +456,25 @@ impl Storage {
         Ok(affected == 1)
     }
 
+    /// Atomically claims a `Missed` or `Failed` job for user-requested late preparation.
+    pub fn try_claim_late_preparation(
+        &self,
+        job_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, StorageError> {
+        let preparing = serde_json::to_string(&ScheduleStatus::Preparing)?;
+        let missed = serde_json::to_string(&ScheduleStatus::Missed)?;
+        let failed = serde_json::to_string(&ScheduleStatus::Failed)?;
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let affected = conn.execute(
+            "UPDATE schedule_jobs
+             SET status = ?1, last_error = NULL, updated_at = ?2
+             WHERE id = ?3 AND status IN (?4, ?5)",
+            params![preparing, now_ms, job_id, missed, failed],
+        )?;
+        Ok(affected == 1)
+    }
+
     pub fn update_job_status(
         &self,
         job_id: &str,
@@ -434,6 +493,38 @@ impl Storage {
                  updated_at = ?4
              WHERE id = ?5",
             params![status_str, last_error, triggered_at, updated_at, job_id],
+        )?;
+        Ok(affected == 1)
+    }
+
+    /// Transitions a job out of `Preparing` only if it has not been cancelled
+    /// or otherwise modified while preparation actions were running.
+    pub fn finish_preparation_if_still_preparing(
+        &self,
+        job_id: &str,
+        status: ScheduleStatus,
+        last_error: Option<String>,
+        triggered_at: Option<String>,
+        updated_at: i64,
+    ) -> Result<bool, StorageError> {
+        let preparing_str = serde_json::to_string(&ScheduleStatus::Preparing)?;
+        let status_str = serde_json::to_string(&status)?;
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let affected = conn.execute(
+            "UPDATE schedule_jobs
+             SET status = ?1,
+                 last_error = ?2,
+                 triggered_at = COALESCE(?3, triggered_at),
+                 updated_at = ?4
+             WHERE id = ?5 AND status = ?6",
+            params![
+                status_str,
+                last_error,
+                triggered_at,
+                updated_at,
+                job_id,
+                preparing_str
+            ],
         )?;
         Ok(affected == 1)
     }
@@ -607,5 +698,34 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(db_path.with_extension("sqlite3-wal"));
         let _ = std::fs::remove_file(db_path.with_extension("sqlite3-shm"));
+    }
+
+    #[test]
+    fn atomic_save_rolls_back_journey_when_schedule_write_fails() {
+        let store = Storage::open_in_memory().expect("in-memory db");
+        let journey = make_journey();
+        let job = build_schedule_job(&journey, ist_now()).expect("build job");
+
+        // Deliberately force the second write (to schedule_jobs) to fail.
+        {
+            let conn = store.conn.lock().expect("lock");
+            conn.execute_batch(
+                "CREATE TRIGGER fail_schedule_insert
+                 BEFORE INSERT ON schedule_jobs
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated schedule_jobs write failure');
+                 END;",
+            )
+            .expect("create trigger");
+        }
+
+        let err = store
+            .upsert_journey_and_schedule_tx(&journey, &job)
+            .unwrap_err();
+        assert!(matches!(err, StorageError::Db(_)));
+
+        // Both tables must remain empty: no orphan journey or orphan schedule job.
+        assert!(store.list_journeys().expect("list journeys").is_empty());
+        assert!(store.list_schedule_jobs().expect("list jobs").is_empty());
     }
 }

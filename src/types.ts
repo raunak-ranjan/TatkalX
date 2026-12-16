@@ -1,4 +1,4 @@
-export type TravelClass = "1A" | "2A" | "3A" | "3E" | "CC" | "SL" | "2S";
+export type TravelClass = "1A" | "FC" | "EC" | "2A" | "3A" | "3E" | "CC" | "SL" | "2S";
 
 export type Passenger = {
   id: string;

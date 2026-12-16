@@ -64,11 +64,7 @@ pub fn save_journey(
     state: State<'_, AppState>,
     journey: Journey,
 ) -> Result<AutomationSnapshot, String> {
-    state
-        .storage
-        .upsert_journey(&journey)
-        .map_err(|e| e.to_string())?;
-    state.scheduler.sync_journey_schedule(&journey)?;
+    state.scheduler.save_journey_and_schedule(&journey)?;
     build_snapshot(&app, &state)
 }
 

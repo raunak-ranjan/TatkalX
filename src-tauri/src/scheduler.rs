@@ -1,5 +1,5 @@
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeZone};
 use chrono_tz::Asia::Kolkata;
@@ -16,31 +16,57 @@ use crate::storage::{Storage, StorageError};
 
 const SETTING_PAUSED: &str = "scheduler_paused";
 const MAX_MONOTONIC_WAIT: Duration = Duration::from_secs(15);
+const CLOCK_SKEW_THRESHOLD_MS: i64 = 60_000;
+
+pub trait Clock: Send + Sync {
+    fn now_ist(&self) -> DateTime<Tz>;
+}
+
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_ist(&self) -> DateTime<Tz> {
+        ist_now()
+    }
+}
 
 #[derive(Clone)]
 pub struct SchedulerService {
     storage: Storage,
     notifier: Arc<dyn Notifier>,
     opener: Arc<dyn UrlOpener>,
+    clock: Arc<dyn Clock>,
     wake: Arc<Notify>,
+    last_tick: Arc<Mutex<Option<(i64, Instant)>>>,
 }
 
 impl SchedulerService {
     pub fn new(storage: Storage, notifier: Arc<dyn Notifier>, opener: Arc<dyn UrlOpener>) -> Self {
+        Self::with_clock(storage, notifier, opener, Arc::new(SystemClock))
+    }
+
+    pub fn with_clock(
+        storage: Storage,
+        notifier: Arc<dyn Notifier>,
+        opener: Arc<dyn UrlOpener>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         Self {
             storage,
             notifier,
             opener,
+            clock,
             wake: Arc::new(Notify::new()),
+            last_tick: Arc::new(Mutex::new(None)),
         }
     }
 
     pub fn spawn_background_loop(&self) {
         let svc = self.clone();
         tauri::async_runtime::spawn(async move {
-            svc.recover_on_startup_at(ist_now());
+            svc.recover_on_startup_at(svc.clock.now_ist());
             loop {
-                let now = ist_now();
+                let now = svc.clock.now_ist();
                 svc.tick_at(now);
 
                 let wait_duration = svc.next_wait_duration(now);
@@ -92,13 +118,32 @@ impl SchedulerService {
         Ok(())
     }
 
+    pub fn save_journey_and_schedule(&self, journey: &Journey) -> Result<ScheduleJob, String> {
+        let now = ist_now();
+        let job = build_schedule_job(journey, now).map_err(|e| e.to_string())?;
+        self.storage
+            .upsert_journey_and_schedule_tx(journey, &job)
+            .map_err(|e| e.to_string())?;
+        self.record_schedule_sync_activity(now, journey, &job);
+        Ok(job)
+    }
+
     pub fn sync_journey_schedule(&self, journey: &Journey) -> Result<ScheduleJob, String> {
         let now = ist_now();
         let job = build_schedule_job(journey, now).map_err(|e| e.to_string())?;
         self.storage
             .upsert_schedule_job(&job)
             .map_err(|e| e.to_string())?;
+        self.record_schedule_sync_activity(now, journey, &job);
+        Ok(job)
+    }
 
+    fn record_schedule_sync_activity(
+        &self,
+        now: DateTime<Tz>,
+        journey: &Journey,
+        job: &ScheduleJob,
+    ) {
         let (level, action, msg) = match job.status {
             ScheduleStatus::Disabled => (
                 ActivityLevel::Info,
@@ -147,7 +192,6 @@ impl SchedulerService {
             &msg,
         );
         self.notify_change();
-        Ok(job)
     }
 
     pub fn recover_on_startup_at(&self, now_ist: DateTime<Tz>) {
@@ -209,6 +253,7 @@ impl SchedulerService {
 
     pub fn tick_at(&self, now_ist: DateTime<Tz>) {
         let now_ms = now_ist.timestamp_millis();
+        self.check_clock_anomaly(now_ist, now_ms);
         let paused = self.is_paused().unwrap_or(false);
 
         let jobs = match self.storage.list_schedule_jobs() {
@@ -270,6 +315,44 @@ impl SchedulerService {
         }
     }
 
+    fn check_clock_anomaly(&self, now_ist: DateTime<Tz>, now_ms: i64) {
+        let mono_now = Instant::now();
+        let Ok(mut guard) = self.last_tick.lock() else {
+            return;
+        };
+        if let Some((prev_wall_ms, prev_mono)) = *guard {
+            let wall_delta_ms = now_ms - prev_wall_ms;
+            let mono_delta_ms =
+                i64::try_from(mono_now.duration_since(prev_mono).as_millis()).unwrap_or(i64::MAX);
+            if wall_delta_ms < -5_000 {
+                self.log_activity(
+                    now_ist,
+                    None,
+                    None,
+                    ActivityLevel::Warning,
+                    "clock_jump_backward",
+                    &format!(
+                        "System clock moved backward by {}s; revalidating schedules against IST.",
+                        (-wall_delta_ms) / 1000
+                    ),
+                );
+            } else if wall_delta_ms - mono_delta_ms > CLOCK_SKEW_THRESHOLD_MS {
+                self.log_activity(
+                    now_ist,
+                    None,
+                    None,
+                    ActivityLevel::Warning,
+                    "sleep_wake_or_clock_jump",
+                    &format!(
+                        "Detected system sleep/wake or forward clock jump ({}s); revalidating schedules.",
+                        (wall_delta_ms - mono_delta_ms) / 1000
+                    ),
+                );
+            }
+        }
+        *guard = Some((now_ms, mono_now));
+    }
+
     fn execute_claimed_preparation(
         &self,
         job: &ScheduleJob,
@@ -297,13 +380,21 @@ impl SchedulerService {
                 }
             }
         } else {
-            let _ = self.storage.update_job_status(
-                &job.id,
-                ScheduleStatus::Preparing,
-                None,
-                None,
-                now_ms,
-            );
+            match self.storage.try_claim_late_preparation(&job.id, now_ms) {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(e) => {
+                    self.log_activity(
+                        now_ist,
+                        Some(job.journey_id.clone()),
+                        Some(job.id.clone()),
+                        ActivityLevel::Error,
+                        "late_claim_failed",
+                        &format!("Could not claim late preparation: {e}"),
+                    );
+                    return;
+                }
+            }
         }
 
         let journey = match self.storage.get_journey(&job.journey_id) {
@@ -381,15 +472,36 @@ impl SchedulerService {
             );
         }
 
+        // Abort safely if the user cancelled the job while notifications were running.
+        if let Ok(Some(current)) = self.storage.get_schedule_job(&job.id) {
+            if current.status != ScheduleStatus::Preparing {
+                self.log_activity(
+                    now_ist,
+                    Some(journey.id),
+                    Some(job.id.clone()),
+                    ActivityLevel::Warning,
+                    "preparation_aborted_cancelled",
+                    "Preparation aborted before opening IRCTC because job was cancelled.",
+                );
+                return;
+            }
+        }
+
         match self.opener.open_official_irctc() {
             Ok(()) => {
-                let _ = self.storage.update_job_status(
-                    &job.id,
-                    ScheduleStatus::ActionNeeded,
-                    None,
-                    Some(now_ist.to_rfc3339()),
-                    now_ms,
-                );
+                let transitioned = self
+                    .storage
+                    .finish_preparation_if_still_preparing(
+                        &job.id,
+                        ScheduleStatus::ActionNeeded,
+                        None,
+                        Some(now_ist.to_rfc3339()),
+                        now_ms,
+                    )
+                    .unwrap_or(false);
+                if !transitioned {
+                    return;
+                }
                 let msg = if is_late_manual {
                     format!(
                         "Late preparation opened official IRCTC page for {} ({}). User action required.",
@@ -417,13 +529,19 @@ impl SchedulerService {
             }
             Err(e) => {
                 let reason = format!("Failed to open official IRCTC URL: {e}");
-                let _ = self.storage.update_job_status(
-                    &job.id,
-                    ScheduleStatus::Failed,
-                    Some(reason.clone()),
-                    Some(now_ist.to_rfc3339()),
-                    now_ms,
-                );
+                let transitioned = self
+                    .storage
+                    .finish_preparation_if_still_preparing(
+                        &job.id,
+                        ScheduleStatus::Failed,
+                        Some(reason.clone()),
+                        Some(now_ist.to_rfc3339()),
+                        now_ms,
+                    )
+                    .unwrap_or(false);
+                if !transitioned {
+                    return;
+                }
                 self.log_activity(
                     now_ist,
                     Some(journey.id),
@@ -849,5 +967,146 @@ mod tests {
 
         assert_eq!(opener.open_count.load(Ordering::SeqCst), 1);
         assert_eq!(notifier.foreground_count.load(Ordering::SeqCst), 1);
+    }
+
+    struct MockClock {
+        now: Mutex<DateTime<Tz>>,
+    }
+
+    impl MockClock {
+        fn new(initial: DateTime<Tz>) -> Self {
+            Self {
+                now: Mutex::new(initial),
+            }
+        }
+
+        fn set(&self, next: DateTime<Tz>) {
+            if let Ok(mut g) = self.now.lock() {
+                *g = next;
+            }
+        }
+    }
+
+    impl Clock for MockClock {
+        fn now_ist(&self) -> DateTime<Tz> {
+            *self.now.lock().expect("mock clock lock")
+        }
+    }
+
+    struct CancellingNotifier {
+        storage: Storage,
+        job_id: String,
+    }
+
+    impl Notifier for CancellingNotifier {
+        fn notify_preparation(&self, _title: &str, _body: &str) -> Result<(), NotificationError> {
+            // Simulate user clicking Emergency Cancel while preparation is in flight
+            let _ = self.storage.update_job_status(
+                &self.job_id,
+                ScheduleStatus::Cancelled,
+                Some("Cancelled by user during preparation.".to_string()),
+                None,
+                1700000000000,
+            );
+            Ok(())
+        }
+
+        fn bring_app_forward(&self) -> Result<(), NotificationError> {
+            Ok(())
+        }
+
+        fn emit_update(&self, _payload: AutomationEventPayload) {}
+    }
+
+    #[test]
+    fn cancel_during_preparation_aborts_open_and_stays_cancelled() {
+        let storage = Storage::open_in_memory().expect("db");
+        let j = test_journey();
+        storage.upsert_journey(&j).expect("save journey");
+        let created_at = SchedulerService::ist_from_ymdhms(2027, 3, 8, 12, 0, 0).unwrap();
+        let job = build_schedule_job(&j, created_at).expect("job");
+        storage.upsert_schedule_job(&job).expect("save job");
+
+        let notifier = Arc::new(CancellingNotifier {
+            storage: storage.clone(),
+            job_id: job.id.clone(),
+        });
+        let opener = Arc::new(MockOpener::new(false));
+        let svc = SchedulerService::new(storage.clone(), notifier, opener.clone());
+
+        let at_trigger = SchedulerService::ist_from_ymdhms(2027, 3, 9, 9, 50, 0).unwrap();
+        svc.tick_at(at_trigger);
+
+        assert_eq!(opener.open_count.load(Ordering::SeqCst), 0);
+        let final_job = storage.get_schedule_job(&job.id).unwrap().unwrap();
+        assert_eq!(final_job.status, ScheduleStatus::Cancelled);
+
+        let logs = storage.list_activity(10).expect("logs");
+        assert!(logs
+            .iter()
+            .any(|l| l.action == "preparation_aborted_cancelled"));
+    }
+
+    #[test]
+    fn detects_clock_jumps_and_preserves_idempotency_across_restart() {
+        let db_path = std::env::temp_dir().join(format!(
+            "tatkalx_clock_idem_{}.sqlite3",
+            uuid::Uuid::new_v4()
+        ));
+        let j = test_journey();
+        let created_at = SchedulerService::ist_from_ymdhms(2027, 3, 8, 12, 0, 0).unwrap();
+        let job = build_schedule_job(&j, created_at).expect("job");
+
+        let opener = Arc::new(MockOpener::new(false));
+        let notifier = Arc::new(MockNotifier::new(false));
+        let clock = Arc::new(MockClock::new(
+            SchedulerService::ist_from_ymdhms(2027, 3, 9, 9, 45, 0).unwrap(),
+        ));
+
+        {
+            let storage = Storage::open(&db_path).expect("open db");
+            storage.upsert_journey(&j).expect("save journey");
+            storage.upsert_schedule_job(&job).expect("save job");
+
+            let svc = SchedulerService::with_clock(
+                storage.clone(),
+                notifier.clone(),
+                opener.clone(),
+                clock.clone(),
+            );
+            svc.tick_at(clock.now_ist());
+
+            // Backward clock jump (1 minute back)
+            clock.set(SchedulerService::ist_from_ymdhms(2027, 3, 9, 9, 44, 0).unwrap());
+            svc.tick_at(clock.now_ist());
+            assert_eq!(opener.open_count.load(Ordering::SeqCst), 0);
+
+            // Forward clock jump to trigger time (9:50 AM IST)
+            clock.set(SchedulerService::ist_from_ymdhms(2027, 3, 9, 9, 50, 0).unwrap());
+            svc.tick_at(clock.now_ist());
+            assert_eq!(opener.open_count.load(Ordering::SeqCst), 1);
+
+            let logs = storage.list_activity(20).expect("logs");
+            assert!(logs.iter().any(|l| l.action == "clock_jump_backward"));
+            assert!(logs.iter().any(|l| l.action == "sleep_wake_or_clock_jump"));
+        }
+
+        // Simulate restart with fresh Storage & SchedulerService; must NOT re-trigger
+        {
+            let storage = Storage::open(&db_path).expect("reopen db");
+            let svc = SchedulerService::with_clock(
+                storage.clone(),
+                notifier,
+                opener.clone(),
+                clock.clone(),
+            );
+            svc.recover_on_startup_at(clock.now_ist());
+            svc.tick_at(clock.now_ist());
+            assert_eq!(opener.open_count.load(Ordering::SeqCst), 1);
+        }
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("sqlite3-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("sqlite3-shm"));
     }
 }

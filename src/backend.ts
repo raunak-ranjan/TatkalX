@@ -31,6 +31,8 @@ export function normalizeJourney(raw: Partial<Journey> & Pick<Journey, "id" | "t
   };
 }
 
+export const UNSUPPORTED_TATKAL_CLASSES: ReadonlySet<string> = new Set(["1A", "EC"]);
+
 export function computeIstOpeningPreview(j: Journey): {
   openingDate: Date;
   triggerDate: Date;
@@ -39,6 +41,7 @@ export function computeIstOpeningPreview(j: Journey): {
   openingTimeIstLabel: string;
   triggerTimeIstLabel: string;
 } | null {
+  if (UNSUPPORTED_TATKAL_CLASSES.has(j.travelClass)) return null;
   const sourceDate = j.originDepartureDate?.trim() || j.journeyDate?.trim();
   if (!sourceDate) return null;
 
@@ -51,7 +54,8 @@ export function computeIstOpeningPreview(j: Journey): {
   const py = prevDay.getUTCFullYear();
   const pm = String(prevDay.getUTCMonth() + 1).padStart(2, "0");
   const pd = String(prevDay.getUTCDate()).padStart(2, "0");
-  const hour = j.travelClass === "SL" || j.travelClass === "2S" ? "11" : "10";
+  const hour =
+    j.travelClass === "SL" || j.travelClass === "FC" || j.travelClass === "2S" ? "11" : "10";
 
   const openingIso = `${py}-${pm}-${pd}T${hour}:00:00+05:30`;
   const openingDate = new Date(openingIso);
