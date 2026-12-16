@@ -18,6 +18,17 @@ const SETTING_PAUSED: &str = "scheduler_paused";
 const MAX_MONOTONIC_WAIT: Duration = Duration::from_secs(15);
 const CLOCK_SKEW_THRESHOLD_MS: i64 = 60_000;
 
+struct ActivityEvent<'a> {
+    now_ist: DateTime<Tz>,
+    journey_id: Option<String>,
+    job_id: Option<String>,
+    level: ActivityLevel,
+    action: &'a str,
+    state_transition: Option<&'a str>,
+    success: bool,
+    message: &'a str,
+}
+
 pub trait Clock: Send + Sync {
     fn now_ist(&self) -> DateTime<Tz>;
 }
@@ -190,16 +201,16 @@ impl SchedulerService {
             _ => (None, true),
         };
 
-        self.log_transition(
-            now,
-            Some(journey.id.clone()),
-            Some(job.id.clone()),
+        self.log_transition(ActivityEvent {
+            now_ist: now,
+            journey_id: Some(journey.id.clone()),
+            job_id: Some(job.id.clone()),
             level,
             action,
-            transition,
+            state_transition: transition,
             success,
-            &msg,
-        );
+            message: &msg,
+        });
         if job.status == ScheduleStatus::Scheduled {
             let _ = self.notifier.notify_preparation(
                 &format!(
@@ -217,16 +228,17 @@ impl SchedulerService {
         let jobs = match self.storage.list_schedule_jobs() {
             Ok(j) => j,
             Err(e) => {
-                self.log_transition(
+                let err_msg = format!("Failed to load schedules on startup: {e}");
+                self.log_transition(ActivityEvent {
                     now_ist,
-                    None,
-                    None,
-                    ActivityLevel::Error,
-                    "startup_recovery_error",
-                    None,
-                    false,
-                    &format!("Failed to load schedules on startup: {e}"),
-                );
+                    journey_id: None,
+                    job_id: None,
+                    level: ActivityLevel::Error,
+                    action: "startup_recovery_error",
+                    state_transition: None,
+                    success: false,
+                    message: &err_msg,
+                });
                 return;
             }
         };
@@ -245,16 +257,16 @@ impl SchedulerService {
                     None,
                     now_ms,
                 );
-                self.log_transition(
+                self.log_transition(ActivityEvent {
                     now_ist,
-                    Some(job.journey_id),
-                    Some(job.id),
-                    ActivityLevel::Warning,
-                    "startup_recovery_preparing",
-                    Some("Preparing -> Missed"),
-                    false,
-                    reason,
-                );
+                    journey_id: Some(job.journey_id),
+                    job_id: Some(job.id),
+                    level: ActivityLevel::Warning,
+                    action: "startup_recovery_preparing",
+                    state_transition: Some("Preparing -> Missed"),
+                    success: false,
+                    message: reason,
+                });
                 recovered_missed += 1;
             } else if job.status == ScheduleStatus::BrowserReady {
                 let msg = "App restarted after IRCTC was opened; user action still required.";
@@ -265,16 +277,16 @@ impl SchedulerService {
                     None,
                     now_ms,
                 );
-                self.log_transition(
+                self.log_transition(ActivityEvent {
                     now_ist,
-                    Some(job.journey_id),
-                    Some(job.id),
-                    ActivityLevel::Info,
-                    "startup_recovery_browser_ready",
-                    Some("BrowserReady -> ActionNeeded"),
-                    true,
-                    msg,
-                );
+                    journey_id: Some(job.journey_id),
+                    job_id: Some(job.id),
+                    level: ActivityLevel::Info,
+                    action: "startup_recovery_browser_ready",
+                    state_transition: Some("BrowserReady -> ActionNeeded"),
+                    success: true,
+                    message: msg,
+                });
             } else if job.status == ScheduleStatus::Scheduled && now_ms > job.opening_timestamp_ms {
                 let reason = "Missed scheduled window while app was closed, sleeping, or offline.";
                 let _ = self.storage.update_job_status(
@@ -284,16 +296,16 @@ impl SchedulerService {
                     None,
                     now_ms,
                 );
-                self.log_transition(
+                self.log_transition(ActivityEvent {
                     now_ist,
-                    Some(job.journey_id),
-                    Some(job.id),
-                    ActivityLevel::Warning,
-                    "startup_recovery_missed",
-                    Some("Scheduled -> Missed"),
-                    false,
-                    reason,
-                );
+                    journey_id: Some(job.journey_id),
+                    job_id: Some(job.id),
+                    level: ActivityLevel::Warning,
+                    action: "startup_recovery_missed",
+                    state_transition: Some("Scheduled -> Missed"),
+                    success: false,
+                    message: reason,
+                });
                 recovered_missed += 1;
             } else if job.status == ScheduleStatus::Scheduled {
                 active_scheduled += 1;
@@ -304,20 +316,20 @@ impl SchedulerService {
             let summary = format!(
                 "Startup recovery: {active_scheduled} active schedule(s) restored, {recovered_missed} missed."
             );
-            self.log_transition(
+            self.log_transition(ActivityEvent {
                 now_ist,
-                None,
-                None,
-                if recovered_missed > 0 {
+                journey_id: None,
+                job_id: None,
+                level: if recovered_missed > 0 {
                     ActivityLevel::Warning
                 } else {
                     ActivityLevel::Info
                 },
-                "startup_recovery_completed",
-                None,
-                true,
-                &summary,
-            );
+                action: "startup_recovery_completed",
+                state_transition: None,
+                success: true,
+                message: &summary,
+            });
             if recovered_missed > 0 {
                 let _ = self
                     .notifier
@@ -364,16 +376,16 @@ impl SchedulerService {
                     None,
                     now_ms,
                 );
-                self.log_transition(
+                self.log_transition(ActivityEvent {
                     now_ist,
-                    Some(job.journey_id.clone()),
-                    Some(job.id.clone()),
-                    ActivityLevel::Warning,
-                    "job_missed",
-                    Some("Scheduled -> Missed"),
-                    false,
-                    reason,
-                );
+                    journey_id: Some(job.journey_id.clone()),
+                    job_id: Some(job.id.clone()),
+                    level: ActivityLevel::Warning,
+                    action: "job_missed",
+                    state_transition: Some("Scheduled -> Missed"),
+                    success: false,
+                    message: reason,
+                });
                 let _ = self
                     .notifier
                     .notify_preparation("TatkalX: Schedule Missed", reason);
@@ -519,19 +531,20 @@ impl SchedulerService {
             }
         };
 
-        self.log_transition(
-            now_ist,
-            Some(journey.id.clone()),
-            Some(job.id.clone()),
-            ActivityLevel::Info,
-            "preparation_started",
-            Some("Scheduled -> Preparing"),
-            true,
-            &format!(
-                "Preparation started for {} ({}) — {} -> {}.",
-                journey.train_number, journey.train_name, journey.from, journey.to
-            ),
+        let prep_msg = format!(
+            "Preparation started for {} ({}) — {} -> {}.",
+            journey.train_number, journey.train_name, journey.from, journey.to
         );
+        self.log_transition(ActivityEvent {
+            now_ist,
+            journey_id: Some(journey.id.clone()),
+            job_id: Some(job.id.clone()),
+            level: ActivityLevel::Info,
+            action: "preparation_started",
+            state_transition: Some("Scheduled -> Preparing"),
+            success: true,
+            message: &prep_msg,
+        });
 
         let title = format!(
             "TatkalX: {} {} ({})",
@@ -545,44 +558,46 @@ impl SchedulerService {
         );
 
         if let Err(e) = self.notifier.notify_preparation(&title, &body) {
-            self.log_transition(
+            let err_msg = format!("Desktop notification failed: {e}");
+            self.log_transition(ActivityEvent {
                 now_ist,
-                Some(journey.id.clone()),
-                Some(job.id.clone()),
-                ActivityLevel::Warning,
-                "notification_failed",
-                None,
-                false,
-                &format!("Desktop notification failed: {e}"),
-            );
+                journey_id: Some(journey.id.clone()),
+                job_id: Some(job.id.clone()),
+                level: ActivityLevel::Warning,
+                action: "notification_failed",
+                state_transition: None,
+                success: false,
+                message: &err_msg,
+            });
         }
 
         if let Err(e) = self.notifier.bring_app_forward() {
-            self.log_transition(
+            let err_msg = format!("Could not bring window forward: {e}");
+            self.log_transition(ActivityEvent {
                 now_ist,
-                Some(journey.id.clone()),
-                Some(job.id.clone()),
-                ActivityLevel::Warning,
-                "foreground_failed",
-                None,
-                false,
-                &format!("Could not bring window forward: {e}"),
-            );
+                journey_id: Some(journey.id.clone()),
+                job_id: Some(job.id.clone()),
+                level: ActivityLevel::Warning,
+                action: "foreground_failed",
+                state_transition: None,
+                success: false,
+                message: &err_msg,
+            });
         }
 
         // Abort safely if the user cancelled the job while notifications were running.
         if let Ok(Some(current)) = self.storage.get_schedule_job(&job.id) {
             if current.status != ScheduleStatus::Preparing {
-                self.log_transition(
+                self.log_transition(ActivityEvent {
                     now_ist,
-                    Some(journey.id),
-                    Some(job.id.clone()),
-                    ActivityLevel::Warning,
-                    "preparation_aborted_cancelled",
-                    Some("Preparing -> Cancelled"),
-                    false,
-                    "Preparation aborted before opening IRCTC because job was cancelled.",
-                );
+                    journey_id: Some(journey.id),
+                    job_id: Some(job.id.clone()),
+                    level: ActivityLevel::Warning,
+                    action: "preparation_aborted_cancelled",
+                    state_transition: Some("Preparing -> Cancelled"),
+                    success: false,
+                    message: "Preparation aborted before opening IRCTC because job was cancelled.",
+                });
                 return;
             }
         }
@@ -615,26 +630,26 @@ impl SchedulerService {
                         journey.train_number, journey.train_name
                     )
                 };
-                self.log_transition(
+                self.log_transition(ActivityEvent {
                     now_ist,
-                    Some(journey.id.clone()),
-                    Some(job.id.clone()),
-                    ActivityLevel::Success,
-                    "browser_launch_succeeded",
-                    Some("Preparing -> BrowserReady -> ActionNeeded"),
-                    true,
-                    &msg,
-                );
-                self.log_transition(
+                    journey_id: Some(journey.id.clone()),
+                    job_id: Some(job.id.clone()),
+                    level: ActivityLevel::Success,
+                    action: "browser_launch_succeeded",
+                    state_transition: Some("Preparing -> BrowserReady -> ActionNeeded"),
+                    success: true,
+                    message: &msg,
+                });
+                self.log_transition(ActivityEvent {
                     now_ist,
-                    Some(journey.id),
-                    Some(job.id.clone()),
-                    ActivityLevel::Info,
-                    "preparation_completed",
-                    Some("BrowserReady -> ActionNeeded"),
-                    true,
-                    "Preparation completed; awaiting user login, CAPTCHA, and payment on IRCTC.",
-                );
+                    journey_id: Some(journey.id),
+                    job_id: Some(job.id.clone()),
+                    level: ActivityLevel::Info,
+                    action: "preparation_completed",
+                    state_transition: Some("BrowserReady -> ActionNeeded"),
+                    success: true,
+                    message: "Preparation completed; awaiting user login, CAPTCHA, and payment on IRCTC.",
+                });
                 self.notifier.emit_update(AutomationEventPayload {
                     kind: "actionNeeded".to_string(),
                     job_id: Some(job.id.clone()),
@@ -656,16 +671,16 @@ impl SchedulerService {
                 if !transitioned {
                     return;
                 }
-                self.log_transition(
+                self.log_transition(ActivityEvent {
                     now_ist,
-                    Some(journey.id),
-                    Some(job.id.clone()),
-                    ActivityLevel::Error,
-                    "open_url_failed",
-                    Some("Preparing -> Failed"),
-                    false,
-                    &reason,
-                );
+                    journey_id: Some(journey.id),
+                    job_id: Some(job.id.clone()),
+                    level: ActivityLevel::Error,
+                    action: "open_url_failed",
+                    state_transition: Some("Preparing -> Failed"),
+                    success: false,
+                    message: &reason,
+                });
                 let _ = self
                     .notifier
                     .notify_preparation("TatkalX: Browser Launch Failed", &reason);
@@ -696,16 +711,16 @@ impl SchedulerService {
             )
             .map_err(|e| e.to_string())?;
 
-        self.log_transition(
-            now,
-            Some(job.journey_id),
-            Some(job.id),
-            ActivityLevel::Warning,
-            "job_cancelled",
-            Some("Active -> Cancelled"),
-            true,
-            "Scheduled automation cancelled by user.",
-        );
+        self.log_transition(ActivityEvent {
+            now_ist: now,
+            journey_id: Some(job.journey_id),
+            job_id: Some(job.id),
+            level: ActivityLevel::Warning,
+            action: "job_cancelled",
+            state_transition: Some("Active -> Cancelled"),
+            success: true,
+            message: "Scheduled automation cancelled by user.",
+        });
         let _ = self.notifier.notify_preparation(
             "TatkalX: Schedule Cancelled",
             "Scheduled automation was cancelled by user.",
@@ -805,30 +820,30 @@ impl SchedulerService {
         let now = ist_now();
         match self.opener.open_official_irctc() {
             Ok(()) => {
-                self.log_transition(
-                    now,
-                    None,
-                    None,
-                    ActivityLevel::Success,
-                    "manual_irctc_launch",
-                    None,
-                    true,
-                    "User opened official IRCTC train-search page manually.",
-                );
+                self.log_transition(ActivityEvent {
+                    now_ist: now,
+                    journey_id: None,
+                    job_id: None,
+                    level: ActivityLevel::Success,
+                    action: "manual_irctc_launch",
+                    state_transition: None,
+                    success: true,
+                    message: "User opened official IRCTC train-search page manually.",
+                });
                 Ok(())
             }
             Err(e) => {
                 let msg = e.to_string();
-                self.log_transition(
-                    now,
-                    None,
-                    None,
-                    ActivityLevel::Error,
-                    "manual_irctc_launch_failed",
-                    None,
-                    false,
-                    &msg,
-                );
+                self.log_transition(ActivityEvent {
+                    now_ist: now,
+                    journey_id: None,
+                    job_id: None,
+                    level: ActivityLevel::Error,
+                    action: "manual_irctc_launch_failed",
+                    state_transition: None,
+                    success: false,
+                    message: &msg,
+                });
                 Err(msg)
             }
         }
@@ -843,63 +858,34 @@ impl SchedulerService {
         action: &str,
         message: &str,
     ) {
-        self.record_activity(
+        self.record_activity(ActivityEvent {
             now_ist,
             journey_id,
             job_id,
             level,
             action,
-            None,
-            level != ActivityLevel::Error,
+            state_transition: None,
+            success: level != ActivityLevel::Error,
             message,
-        );
+        });
     }
 
-    fn log_transition(
-        &self,
-        now_ist: DateTime<Tz>,
-        journey_id: Option<String>,
-        job_id: Option<String>,
-        level: ActivityLevel,
-        action: &str,
-        state_transition: Option<&str>,
-        success: bool,
-        message: &str,
-    ) {
-        self.record_activity(
-            now_ist,
-            journey_id,
-            job_id,
-            level,
-            action,
-            state_transition,
-            success,
-            message,
-        );
+    fn log_transition(&self, event: ActivityEvent<'_>) {
+        self.record_activity(event);
     }
 
-    fn record_activity(
-        &self,
-        now_ist: DateTime<Tz>,
-        journey_id: Option<String>,
-        job_id: Option<String>,
-        level: ActivityLevel,
-        action: &str,
-        state_transition: Option<&str>,
-        success: bool,
-        message: &str,
-    ) {
+    fn record_activity(&self, event: ActivityEvent<'_>) {
         let entry = ActivityEntry {
             id: Uuid::new_v4().to_string(),
-            timestamp_ist: now_ist.to_rfc3339(),
-            timestamp_ms: now_ist.timestamp_millis(),
-            journey_id,
-            job_id,
-            level,
-            action: action.to_string(),
-            state_transition: state_transition.map(str::to_string),
-            success,
-            message: message.to_string(),
+            timestamp_ist: event.now_ist.to_rfc3339(),
+            timestamp_ms: event.now_ist.timestamp_millis(),
+            journey_id: event.journey_id,
+            job_id: event.job_id,
+            level: event.level,
+            action: event.action.to_string(),
+            state_transition: event.state_transition.map(str::to_string),
+            success: event.success,
+            message: event.message.to_string(),
         };
         let _ = self.storage.insert_activity(&entry);
     }
