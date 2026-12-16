@@ -5,6 +5,7 @@ import {
   completeScheduleJobNative,
   computeIstOpeningPreview,
   deleteJourneyNative,
+  duplicateJourneyNative,
   hideMainWindowNative,
   isTauriRuntime,
   loadAutomationSnapshot,
@@ -18,11 +19,13 @@ import {
   setAutostartEnabledNative,
   setSchedulerPausedNative,
   subscribeAutomationEvents,
+  updateAppSettingsNative,
   validateJourneyRouteNative,
 } from "./backend";
 import type {
   AutomationSnapshot,
   Journey,
+  JourneyReadinessReport,
   Passenger,
   RouteValidationReport,
   ScheduleJob,
@@ -35,6 +38,7 @@ import type {
 const uid = () => crypto.randomUUID();
 const classes: TravelClass[] = ["1A", "FC", "EC", "2A", "3A", "3E", "CC", "SL", "2S"];
 const leadTimes = [0, 5, 10, 15, 30];
+const berths = ["No preference", "Lower", "Middle", "Upper", "Side Lower", "Side Upper"];
 
 type JourneyForm = Omit<Journey, "id" | "createdAt">;
 
@@ -142,6 +146,12 @@ export default function App() {
     paused: false,
     protectionMode: "Loading local store…",
     autostartEnabled: false,
+    settings: {
+      notificationsEnabled: true,
+      closeToTray: true,
+      startMinimized: false,
+      autostartEnabled: false,
+    },
   });
   const [selected, setSelected] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now());
@@ -153,6 +163,9 @@ export default function App() {
   const [check, setCheck] = useState([true, false, false, false]);
   const [trainLookup, setTrainLookup] = useState<TrainLookupResponse | null>(null);
   const [routeReport, setRouteReport] = useState<RouteValidationReport | null>(null);
+  const [logJourneyFilter, setLogJourneyFilter] = useState<string>("all");
+  const [logLevelFilter, setLogLevelFilter] = useState<string>("all");
+  const [logTypeFilter, setLogTypeFilter] = useState<string>("all");
 
   const refresh = useCallback(async () => {
     try {
@@ -193,7 +206,24 @@ export default function App() {
 
   const journeys = snapshot.journeys;
   const jobs = snapshot.jobs;
-  const active = journeys.find((j) => j.id === selected) ?? journeys[0] ?? null;
+  const jobByJourney = new Map<string, ScheduleJob>(jobs.map((job) => [job.journeyId, job]));
+  const readinessByJourney = new Map(
+    snapshot.readinessReports.map((r) => [r.journeyId, r])
+  );
+  const nextScheduledJob =
+    jobs.find(
+      (j) =>
+        j.status === "scheduled" ||
+        j.status === "preparing" ||
+        j.status === "browserReady" ||
+        j.status === "actionNeeded"
+    ) ?? null;
+  const priorityJourney =
+    (nextScheduledJob ? journeys.find((j) => j.id === nextScheduledJob.journeyId) : undefined) ??
+    journeys.find((j) => j.id === selected) ??
+    journeys[0] ??
+    null;
+  const active = priorityJourney;
   const activePreview = active ? computeIstOpeningPreview(active) : null;
   const target = activePreview?.openingDate ?? null;
   const passengerCount = journeys.reduce((n, j) => n + j.passengers.length, 0);
@@ -211,18 +241,7 @@ export default function App() {
       j.status === "browserReady" ||
       j.status === "actionNeeded"
   ).length;
-  const jobByJourney = new Map<string, ScheduleJob>(jobs.map((job) => [job.journeyId, job]));
-  const readinessByJourney = new Map(
-    snapshot.readinessReports.map((r) => [r.journeyId, r])
-  );
-  const nextScheduledJob =
-    jobs.find(
-      (j) =>
-        j.status === "scheduled" ||
-        j.status === "preparing" ||
-        j.status === "browserReady" ||
-        j.status === "actionNeeded"
-    ) ?? null;
+  const activeJob = active ? jobByJourney.get(active.id) : undefined;
   const activeReadiness = active ? readinessByJourney.get(active.id) : undefined;
   const lastPrepActivity =
     snapshot.activityLog.find((a) =>
@@ -235,6 +254,39 @@ export default function App() {
         "schedule_armed",
       ].includes(a.action)
     ) ?? null;
+
+  const filteredActivityLog = snapshot.activityLog.filter((entry) => {
+    if (logJourneyFilter !== "all" && entry.journeyId !== logJourneyFilter) return false;
+    if (logLevelFilter !== "all" && entry.level !== logLevelFilter) return false;
+    if (logTypeFilter === "schedules" && !entry.action.startsWith("schedule_")) return false;
+    if (
+      logTypeFilter === "preparation" &&
+      !["preparation_started", "preparation_completed", "browser_launch_succeeded", "manual_irctc_launch"].includes(
+        entry.action
+      )
+    ) {
+      return false;
+    }
+    if (
+      logTypeFilter === "failures" &&
+      !["open_url_failed", "manual_irctc_launch_failed", "job_missed", "job_cancelled", "notification_failed"].includes(
+        entry.action
+      ) &&
+      entry.level !== "error"
+    ) {
+      return false;
+    }
+    if (
+      logTypeFilter === "system" &&
+      !entry.action.startsWith("startup_") &&
+      !entry.action.includes("clock") &&
+      !entry.action.includes("sleep") &&
+      !["pause_all", "resume_all"].includes(entry.action)
+    ) {
+      return false;
+    }
+    return true;
+  });
 
   function openNew() {
     setEditing(null);
@@ -524,6 +576,30 @@ export default function App() {
     }
   }
 
+  async function duplicateJourney(id: string) {
+    try {
+      const next = await duplicateJourneyNative(id);
+      setSnapshot(next);
+      setNotice("Journey duplicated as an unarmed draft.");
+    } catch (err) {
+      setNotice(String(err));
+    }
+  }
+
+  async function updateSettings(patch: Partial<AutomationSnapshot["settings"]>) {
+    try {
+      const next = await updateAppSettingsNative({
+        notificationsEnabled: patch.notificationsEnabled ?? snapshot.settings.notificationsEnabled,
+        closeToTray: patch.closeToTray ?? snapshot.settings.closeToTray,
+        startMinimized: patch.startMinimized ?? snapshot.settings.startMinimized,
+      });
+      setSnapshot(next);
+      setNotice("Application settings saved.");
+    } catch (err) {
+      setNotice(String(err));
+    }
+  }
+
   async function handleOpenIrctc() {
     try {
       await openOfficialIrctcNowNative();
@@ -705,15 +781,82 @@ export default function App() {
                     <span>⌁ {active ? `${active.from} → ${active.to}` : "No route selected"}</span>
                     {active && (
                       <span>
-                        ⚡ {active.automaticMode ? `Auto (${active.leadTimeMinutes}m lead)` : "Manual"}
+                        ⚡{" "}
+                        {activeJob
+                          ? statusLabel(activeJob.status)
+                          : active.automaticMode
+                            ? `Auto (${active.leadTimeMinutes}m lead)`
+                            : "Manual"}
                       </span>
+                    )}
+                    {active?.boardingStation && (
+                      <span>▣ Boarding: {active.boardingStation}</span>
                     )}
                   </div>
                 </div>
                 <div className="hero-orbit">
                   <div className="orbit-ring" />
                   <div className="train-glyph">➜</div>
-                  <small>BE READY</small>
+                  <small>{activeJob ? statusLabel(activeJob.status).toUpperCase() : "BE READY"}</small>
+                </div>
+              </section>
+
+              <section className="guided-action-bar">
+                <div className="guided-copy">
+                  <small>RECOMMENDED NEXT STEP</small>
+                  <strong>
+                    {!active
+                      ? "Create a journey preset to begin preparing."
+                      : !snapshot.browserReadiness.ready
+                        ? "Resolve default browser readiness before automatic launch."
+                        : activeJob?.status === "actionNeeded" || activeJob?.status === "browserReady"
+                          ? "IRCTC is open — complete login, CAPTCHA, and payment manually."
+                          : activeJob?.status === "missed" || activeJob?.status === "failed"
+                            ? "Review the missed/failed schedule in Automation."
+                            : activeReadiness && !activeReadiness.isReady
+                              ? activeReadiness.blockingReasons[0]
+                              : snapshot.paused
+                                ? "Automation is paused — resume to allow scheduled triggers."
+                                : !active.automaticMode
+                                  ? "Journey is ready — enable Automatic Mode to arm preparation."
+                                  : `Armed for ${activePreview?.triggerTimeIstLabel ?? "opening window"}. Keep TatkalX running.`}
+                  </strong>
+                </div>
+                <div className="guided-cta">
+                  {!active ? (
+                    <button className="primary-btn" onClick={openNew}>
+                      ＋ Create journey
+                    </button>
+                  ) : activeJob?.status === "actionNeeded" || activeJob?.status === "browserReady" ? (
+                    <>
+                      <button className="primary-btn" onClick={() => void completeJob(activeJob.id)}>
+                        Mark Completed
+                      </button>
+                      <button className="secondary-btn" onClick={() => void handleOpenIrctc()}>
+                        Open IRCTC ↗
+                      </button>
+                    </>
+                  ) : activeJob?.status === "missed" || activeJob?.status === "failed" ? (
+                    <button className="primary-btn" onClick={() => setTab("automation")}>
+                      Review in Automation
+                    </button>
+                  ) : activeReadiness && !activeReadiness.isReady ? (
+                    <button className="primary-btn" onClick={() => openEdit(active)}>
+                      Fix Journey Details
+                    </button>
+                  ) : snapshot.paused ? (
+                    <button className="primary-btn" onClick={() => void togglePauseAll()}>
+                      ▶ Resume Automation
+                    </button>
+                  ) : !active.automaticMode ? (
+                    <button className="primary-btn" onClick={() => void toggleAutomaticMode(active)}>
+                      Enable Automatic Mode
+                    </button>
+                  ) : (
+                    <button className="secondary-btn" onClick={() => void handleOpenIrctc()}>
+                      Open IRCTC ↗
+                    </button>
+                  )}
                 </div>
               </section>
 
@@ -806,7 +949,10 @@ export default function App() {
                 <JourneyCard
                   journey={active}
                   job={jobByJourney.get(active.id)}
+                  readiness={readinessByJourney.get(active.id)}
+                  isNext={nextScheduledJob?.journeyId === active.id}
                   onEdit={() => openEdit(active)}
+                  onDuplicate={() => void duplicateJourney(active.id)}
                   onDelete={() => void deleteJourney(active.id)}
                   onCopy={copy}
                   onToggleAuto={() => void toggleAutomaticMode(active)}
@@ -861,7 +1007,10 @@ export default function App() {
                     key={j.id}
                     journey={j}
                     job={jobByJourney.get(j.id)}
+                    readiness={readinessByJourney.get(j.id)}
+                    isNext={nextScheduledJob?.journeyId === j.id}
                     onEdit={() => openEdit(j)}
+                    onDuplicate={() => void duplicateJourney(j.id)}
                     onDelete={() => void deleteJourney(j.id)}
                     onCopy={copy}
                     onToggleAuto={() => void toggleAutomaticMode(j)}
@@ -897,16 +1046,48 @@ export default function App() {
                     <code>irctc.co.in/nget/train-search</code>.
                   </p>
                 </div>
-                {isTauriRuntime() && (
+                <div className="settings-grid">
                   <label className="autostart-toggle">
                     <input
                       type="checkbox"
-                      checked={snapshot.autostartEnabled}
-                      onChange={() => void toggleAutostart()}
+                      checked={snapshot.settings.notificationsEnabled}
+                      onChange={(e) =>
+                        void updateSettings({ notificationsEnabled: e.target.checked })
+                      }
                     />
-                    <span>Launch on Windows startup</span>
+                    <span>Desktop notifications</span>
                   </label>
-                )}
+                  <label className="autostart-toggle">
+                    <input
+                      type="checkbox"
+                      checked={snapshot.settings.closeToTray}
+                      onChange={(e) => void updateSettings({ closeToTray: e.target.checked })}
+                    />
+                    <span>Hide to tray on close</span>
+                  </label>
+                  {isTauriRuntime() && (
+                    <>
+                      <label className="autostart-toggle">
+                        <input
+                          type="checkbox"
+                          checked={snapshot.settings.startMinimized}
+                          onChange={(e) =>
+                            void updateSettings({ startMinimized: e.target.checked })
+                          }
+                        />
+                        <span>Start minimized to tray</span>
+                      </label>
+                      <label className="autostart-toggle">
+                        <input
+                          type="checkbox"
+                          checked={snapshot.autostartEnabled}
+                          onChange={() => void toggleAutostart()}
+                        />
+                        <span>Launch on Windows login</span>
+                      </label>
+                    </>
+                  )}
+                </div>
               </section>
 
               <div className="uncertainty-banner">
@@ -1028,17 +1209,53 @@ export default function App() {
               <div className="section-row checklist-head">
                 <div>
                   <h3>Activity log</h3>
-                  <p>Durable audit trail of scheduler actions, skips, and errors</p>
+                  <p>Durable audit trail of scheduler actions, skips, and errors (no passenger PII)</p>
                 </div>
-                <span className="count-label">{snapshot.activityLog.length} EVENTS</span>
+                <span className="count-label">{filteredActivityLog.length} EVENTS</span>
+              </div>
+              <div className="log-filters">
+                <select
+                  aria-label="Filter by journey"
+                  value={logJourneyFilter}
+                  onChange={(e) => setLogJourneyFilter(e.target.value)}
+                >
+                  <option value="all">All journeys</option>
+                  {journeys.map((j) => (
+                    <option key={j.id} value={j.id}>
+                      #{j.trainNumber} {j.from}→{j.to}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  aria-label="Filter by status level"
+                  value={logLevelFilter}
+                  onChange={(e) => setLogLevelFilter(e.target.value)}
+                >
+                  <option value="all">All statuses</option>
+                  <option value="success">Success</option>
+                  <option value="info">Info</option>
+                  <option value="warning">Warning</option>
+                  <option value="error">Error</option>
+                </select>
+                <select
+                  aria-label="Filter by event type"
+                  value={logTypeFilter}
+                  onChange={(e) => setLogTypeFilter(e.target.value)}
+                >
+                  <option value="all">All event types</option>
+                  <option value="schedules">Schedules</option>
+                  <option value="preparation">Preparation &amp; Browser</option>
+                  <option value="failures">Missed &amp; Errors</option>
+                  <option value="system">System &amp; Recovery</option>
+                </select>
               </div>
               <div className="activity-list">
-                {snapshot.activityLog.length === 0 ? (
+                {filteredActivityLog.length === 0 ? (
                   <div className="activity-empty">
-                    No scheduler events recorded yet. Enable Automatic Mode on a journey to begin.
+                    No matching scheduler events recorded.
                   </div>
                 ) : (
-                  snapshot.activityLog.map((entry) => (
+                  filteredActivityLog.map((entry) => (
                     <div className={`activity-row ${entry.level}`} key={entry.id}>
                       <span className={`level-dot ${entry.level}`} />
                       <div className="activity-body">
@@ -1068,10 +1285,10 @@ export default function App() {
                     </div>
                     <div className="profile-name">{p.name || "Unnamed passenger"}</div>
                     <div className="muted">
-                      {p.age} years · {p.gender}
+                      {p.age} years · {p.gender} · {p.berth || "No preference"}
                     </div>
                     <div className="profile-route">
-                      {j.from} → {j.to}
+                      #{j.trainNumber} · {j.from} → {j.to} ({j.passengers.length}/4 PNR limit)
                     </div>
                     <button className="text-btn" onClick={() => openEdit(j)}>
                       Edit journey ↗
@@ -1439,6 +1656,15 @@ export default function App() {
                   <option>Female</option>
                   <option>Transgender</option>
                 </select>
+                <select
+                  aria-label="Berth preference"
+                  value={p.berth || "No preference"}
+                  onChange={(e) => updatePassenger(p.id, { berth: e.target.value })}
+                >
+                  {berths.map((b) => (
+                    <option key={b}>{b}</option>
+                  ))}
+                </select>
                 <button className="remove-btn" onClick={() => removePassenger(p.id)}>
                   ×
                 </button>
@@ -1579,14 +1805,20 @@ function StationField({
 function JourneyCard({
   journey: j,
   job,
+  readiness,
+  isNext,
   onEdit,
+  onDuplicate,
   onDelete,
   onCopy,
   onToggleAuto,
 }: {
   journey: Journey;
   job?: ScheduleJob;
+  readiness?: JourneyReadinessReport;
+  isNext?: boolean;
   onEdit: () => void;
+  onDuplicate: () => void;
   onDelete: () => void;
   onCopy: (s: string) => void;
   onToggleAuto: () => void;
@@ -1601,12 +1833,20 @@ function JourneyCard({
           <b>{j.trainName}</b>
           <small>
             #{j.trainNumber} · {j.travelClass} · {j.label || "Saved journey"}
+            {j.boardingStation ? ` · Boarding ${j.boardingStation}` : ""}
           </small>
         </div>
         <div className="journey-actions">
+          {isNext && <span className="precision-badge confirmed">Next Up</span>}
+          {readiness && (
+            <span className={`precision-badge ${readiness.isReady ? "confirmed" : "estimated"}`}>
+              {readiness.isReady ? "Ready" : `${readiness.blockingReasons.length} Blocker(s)`}
+            </span>
+          )}
           <span className={`status-badge ${status}`}>{statusLabel(status)}</span>
           <button onClick={onToggleAuto}>{j.automaticMode ? "Auto: On" : "Auto: Off"}</button>
           <button onClick={onEdit}>Edit</button>
+          <button onClick={onDuplicate}>Duplicate</button>
           <button
             className="danger-text"
             onClick={() => {

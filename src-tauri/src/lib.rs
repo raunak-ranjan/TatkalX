@@ -21,7 +21,7 @@ use crate::browser::{GuardedUrlOpener, TauriUrlOpener};
 use crate::commands::AppState;
 use crate::notifications::TauriNotifier;
 use crate::schedule::ScheduleStatus;
-use crate::scheduler::SchedulerService;
+use crate::scheduler::{SchedulerService, SETTING_CLOSE_TO_TRAY, SETTING_START_MINIMIZED};
 use crate::storage::Storage;
 use crate::train_provider::ReferenceFixtureProvider;
 
@@ -49,6 +49,10 @@ pub fn run() {
 
             scheduler.spawn_background_loop();
 
+            let start_minimized = storage
+                .get_bool_setting(SETTING_START_MINIMIZED, false)
+                .unwrap_or(false);
+
             app.manage(AppState {
                 storage,
                 scheduler,
@@ -59,11 +63,21 @@ pub fn run() {
 
             setup_tray(app)?;
 
+            if start_minimized {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            }
+
             Ok(())
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<AppState>();
+                let close_to_tray = state
+                    .storage
+                    .get_bool_setting(SETTING_CLOSE_TO_TRAY, true)
+                    .unwrap_or(true);
                 let has_active_schedule = state
                     .storage
                     .list_schedule_jobs()
@@ -80,7 +94,7 @@ pub fn run() {
                     })
                     .unwrap_or(false);
 
-                if has_active_schedule {
+                if close_to_tray && has_active_schedule {
                     api.prevent_close();
                     let _ = window.hide();
                 }
@@ -90,6 +104,8 @@ pub fn run() {
             commands::get_automation_snapshot,
             commands::save_journey,
             commands::delete_journey,
+            commands::duplicate_journey,
+            commands::update_app_settings,
             commands::import_legacy_journeys,
             commands::search_stations,
             commands::lookup_train,

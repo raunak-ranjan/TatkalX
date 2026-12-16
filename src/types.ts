@@ -169,6 +169,13 @@ export type RouteValidationReport = {
   note: string;
 };
 
+export type AppSettings = {
+  notificationsEnabled: boolean;
+  closeToTray: boolean;
+  startMinimized: boolean;
+  autostartEnabled: boolean;
+};
+
 export type AutomationSnapshot = {
   journeys: Journey[];
   jobs: ScheduleJob[];
@@ -178,4 +185,5 @@ export type AutomationSnapshot = {
   paused: boolean;
   protectionMode: string;
   autostartEnabled: boolean;
+  settings: AppSettings;
 };

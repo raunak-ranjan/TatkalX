@@ -12,7 +12,9 @@ use crate::journey::{
     JourneyReadinessReport, RouteValidationReport, RouteValidationStatus,
 };
 use crate::schedule::ScheduleJob;
-use crate::scheduler::SchedulerService;
+use crate::scheduler::{
+    SchedulerService, SETTING_CLOSE_TO_TRAY, SETTING_NOTIFICATIONS_ENABLED, SETTING_START_MINIMIZED,
+};
 use crate::secure_store::protection_mode_label;
 use crate::stations::{station_dataset_provenance, StationSearchResponse};
 use crate::storage::Storage;
@@ -28,6 +30,15 @@ pub struct AppState {
     pub tray_pause_item: Arc<Mutex<Option<MenuItem<Wry>>>>,
 }
 
+#[derive(Debug, Clone, serde::Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub notifications_enabled: bool,
+    pub close_to_tray: bool,
+    pub start_minimized: bool,
+    pub autostart_enabled: bool,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutomationSnapshot {
@@ -39,6 +50,7 @@ pub struct AutomationSnapshot {
     pub paused: bool,
     pub protection_mode: String,
     pub autostart_enabled: bool,
+    pub settings: AppSettings,
 }
 
 fn build_snapshot(app: &AppHandle, state: &AppState) -> Result<AutomationSnapshot, String> {
@@ -55,6 +67,18 @@ fn build_snapshot(app: &AppHandle, state: &AppState) -> Result<AutomationSnapsho
     let paused = state.scheduler.is_paused().map_err(|e| e.to_string())?;
     let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
     let browser_readiness = state.opener.check_readiness();
+    let notifications_enabled = state
+        .storage
+        .get_bool_setting(SETTING_NOTIFICATIONS_ENABLED, true)
+        .unwrap_or(true);
+    let close_to_tray = state
+        .storage
+        .get_bool_setting(SETTING_CLOSE_TO_TRAY, true)
+        .unwrap_or(true);
+    let start_minimized = state
+        .storage
+        .get_bool_setting(SETTING_START_MINIMIZED, false)
+        .unwrap_or(false);
 
     Ok(AutomationSnapshot {
         journeys,
@@ -65,6 +89,12 @@ fn build_snapshot(app: &AppHandle, state: &AppState) -> Result<AutomationSnapsho
         paused,
         protection_mode: protection_mode_label().to_string(),
         autostart_enabled,
+        settings: AppSettings {
+            notifications_enabled,
+            close_to_tray,
+            start_minimized,
+            autostart_enabled,
+        },
     })
 }
 
@@ -171,6 +201,39 @@ pub fn delete_journey(
         .delete_journey(&journey_id)
         .map_err(|e| e.to_string())?;
     state.scheduler.notify_change();
+    build_snapshot(&app, &state)
+}
+
+#[tauri::command]
+pub fn duplicate_journey(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    journey_id: String,
+) -> Result<AutomationSnapshot, String> {
+    state.scheduler.duplicate_journey(&journey_id)?;
+    build_snapshot(&app, &state)
+}
+
+#[tauri::command]
+pub fn update_app_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    notifications_enabled: bool,
+    close_to_tray: bool,
+    start_minimized: bool,
+) -> Result<AutomationSnapshot, String> {
+    state
+        .storage
+        .set_bool_setting(SETTING_NOTIFICATIONS_ENABLED, notifications_enabled)
+        .map_err(|e| e.to_string())?;
+    state
+        .storage
+        .set_bool_setting(SETTING_CLOSE_TO_TRAY, close_to_tray)
+        .map_err(|e| e.to_string())?;
+    state
+        .storage
+        .set_bool_setting(SETTING_START_MINIMIZED, start_minimized)
+        .map_err(|e| e.to_string())?;
     build_snapshot(&app, &state)
 }
 

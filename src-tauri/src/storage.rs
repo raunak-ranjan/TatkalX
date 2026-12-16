@@ -733,6 +733,17 @@ impl Storage {
         Ok(())
     }
 
+    pub fn get_bool_setting(&self, key: &str, default: bool) -> Result<bool, StorageError> {
+        match self.get_setting(key)? {
+            Some(v) => Ok(v == "true"),
+            None => Ok(default),
+        }
+    }
+
+    pub fn set_bool_setting(&self, key: &str, value: bool) -> Result<(), StorageError> {
+        self.set_setting(key, if value { "true" } else { "false" })
+    }
+
     pub fn insert_activity(&self, entry: &ActivityEntry) -> Result<(), StorageError> {
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
         conn.execute(
@@ -1179,6 +1190,37 @@ mod tests {
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .expect("user_version");
             assert_eq!(ver, 3);
+        }
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("sqlite3-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("sqlite3-shm"));
+    }
+
+    #[test]
+    fn persists_app_settings_across_reopen() {
+        let db_path =
+            std::env::temp_dir().join(format!("tatkalx_settings_{}.sqlite3", uuid::Uuid::new_v4()));
+
+        {
+            let store = Storage::open(&db_path).expect("open db");
+            assert!(store
+                .get_bool_setting("notifications_enabled", true)
+                .unwrap());
+            store
+                .set_bool_setting("notifications_enabled", false)
+                .unwrap();
+            store.set_bool_setting("close_to_tray", false).unwrap();
+            store.set_bool_setting("start_minimized", true).unwrap();
+        }
+
+        {
+            let reopened = Storage::open(&db_path).expect("reopen db");
+            assert!(!reopened
+                .get_bool_setting("notifications_enabled", true)
+                .unwrap());
+            assert!(!reopened.get_bool_setting("close_to_tray", true).unwrap());
+            assert!(reopened.get_bool_setting("start_minimized", false).unwrap());
         }
 
         let _ = std::fs::remove_file(&db_path);

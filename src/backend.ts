@@ -142,6 +142,12 @@ function browserFallbackSnapshot(): AutomationSnapshot {
     paused: false,
     protectionMode: "Prototype-only localStorage (web preview — launch Tauri desktop for SQLite + DPAPI)",
     autostartEnabled: false,
+    settings: {
+      notificationsEnabled: true,
+      closeToTray: true,
+      startMinimized: false,
+      autostartEnabled: false,
+    },
   };
 }
 
@@ -176,6 +182,36 @@ export async function deleteJourneyNative(journeyId: string): Promise<Automation
     return browserFallbackSnapshot();
   }
   return invoke<AutomationSnapshot>("delete_journey", { journeyId });
+}
+
+export async function duplicateJourneyNative(journeyId: string): Promise<AutomationSnapshot> {
+  if (!isTauriRuntime()) {
+    const current = loadLegacyJourneys().map(normalizeJourney);
+    const orig = current.find((j) => j.id === journeyId);
+    if (orig) {
+      const copy = normalizeJourney({
+        ...orig,
+        id: crypto.randomUUID(),
+        label: orig.label ? `${orig.label} (Copy)` : `${orig.trainNumber} Copy`,
+        automaticMode: false,
+        originDateConfirmed: false,
+        routeConfirmed: false,
+        createdAt: Date.now(),
+      });
+      saveLegacyJourneys([copy, ...current]);
+    }
+    return browserFallbackSnapshot();
+  }
+  return invoke<AutomationSnapshot>("duplicate_journey", { journeyId });
+}
+
+export async function updateAppSettingsNative(settings: {
+  notificationsEnabled: boolean;
+  closeToTray: boolean;
+  startMinimized: boolean;
+}): Promise<AutomationSnapshot> {
+  if (!isTauriRuntime()) return browserFallbackSnapshot();
+  return invoke<AutomationSnapshot>("update_app_settings", settings);
 }
 
 export async function setSchedulerPausedNative(paused: boolean): Promise<AutomationSnapshot> {

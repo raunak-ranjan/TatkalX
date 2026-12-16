@@ -15,6 +15,9 @@ use crate::schedule::{build_schedule_job, ist_now, ScheduleJob, ScheduleStatus};
 use crate::storage::{Storage, StorageError};
 
 const SETTING_PAUSED: &str = "scheduler_paused";
+pub const SETTING_NOTIFICATIONS_ENABLED: &str = "notifications_enabled";
+pub const SETTING_CLOSE_TO_TRAY: &str = "close_to_tray";
+pub const SETTING_START_MINIMIZED: &str = "start_minimized";
 const MAX_MONOTONIC_WAIT: Duration = Duration::from_secs(15);
 const CLOCK_SKEW_THRESHOLD_MS: i64 = 60_000;
 
@@ -212,7 +215,7 @@ impl SchedulerService {
             message: &msg,
         });
         if job.status == ScheduleStatus::Scheduled {
-            let _ = self.notifier.notify_preparation(
+            self.maybe_notify(
                 &format!(
                     "TatkalX: Scheduled {} {}",
                     journey.train_number, journey.train_name
@@ -331,9 +334,7 @@ impl SchedulerService {
                 message: &summary,
             });
             if recovered_missed > 0 {
-                let _ = self
-                    .notifier
-                    .notify_preparation("TatkalX: Missed Schedule on Startup", &summary);
+                self.maybe_notify("TatkalX: Missed Schedule on Startup", &summary);
             }
         }
     }
@@ -386,9 +387,7 @@ impl SchedulerService {
                     success: false,
                     message: reason,
                 });
-                let _ = self
-                    .notifier
-                    .notify_preparation("TatkalX: Schedule Missed", reason);
+                self.maybe_notify("TatkalX: Schedule Missed", reason);
                 self.notifier.emit_update(AutomationEventPayload {
                     kind: "missed".to_string(),
                     job_id: Some(job.id),
@@ -557,18 +556,20 @@ impl SchedulerService {
             journey.from, journey.to, job.opening_time_ist
         );
 
-        if let Err(e) = self.notifier.notify_preparation(&title, &body) {
-            let err_msg = format!("Desktop notification failed: {e}");
-            self.log_transition(ActivityEvent {
-                now_ist,
-                journey_id: Some(journey.id.clone()),
-                job_id: Some(job.id.clone()),
-                level: ActivityLevel::Warning,
-                action: "notification_failed",
-                state_transition: None,
-                success: false,
-                message: &err_msg,
-            });
+        if self.notifications_enabled() {
+            if let Err(e) = self.notifier.notify_preparation(&title, &body) {
+                let err_msg = format!("Desktop notification failed: {e}");
+                self.log_transition(ActivityEvent {
+                    now_ist,
+                    journey_id: Some(journey.id.clone()),
+                    job_id: Some(job.id.clone()),
+                    level: ActivityLevel::Warning,
+                    action: "notification_failed",
+                    state_transition: None,
+                    success: false,
+                    message: &err_msg,
+                });
+            }
         }
 
         if let Err(e) = self.notifier.bring_app_forward() {
@@ -681,9 +682,7 @@ impl SchedulerService {
                     success: false,
                     message: &reason,
                 });
-                let _ = self
-                    .notifier
-                    .notify_preparation("TatkalX: Browser Launch Failed", &reason);
+                self.maybe_notify("TatkalX: Browser Launch Failed", &reason);
                 self.notifier.emit_update(AutomationEventPayload {
                     kind: "failed".to_string(),
                     job_id: Some(job.id.clone()),
@@ -721,7 +720,7 @@ impl SchedulerService {
             success: true,
             message: "Scheduled automation cancelled by user.",
         });
-        let _ = self.notifier.notify_preparation(
+        self.maybe_notify(
             "TatkalX: Schedule Cancelled",
             "Scheduled automation was cancelled by user.",
         );
@@ -814,6 +813,64 @@ impl SchedulerService {
             Some(_) => Duration::from_secs(1),
             None => MAX_MONOTONIC_WAIT,
         }
+    }
+
+    pub fn notifications_enabled(&self) -> bool {
+        self.storage
+            .get_bool_setting(SETTING_NOTIFICATIONS_ENABLED, true)
+            .unwrap_or(true)
+    }
+
+    fn maybe_notify(&self, title: &str, body: &str) {
+        if self.notifications_enabled() {
+            let _ = self.notifier.notify_preparation(title, body);
+        }
+    }
+
+    pub fn duplicate_journey(&self, journey_id: &str) -> Result<Journey, String> {
+        let orig = self
+            .storage
+            .get_journey(journey_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Journey not found.".to_string())?;
+
+        let now = ist_now();
+        let copy_label = if orig.label.trim().is_empty() {
+            format!("{} Copy", orig.train_number)
+        } else {
+            format!("{} (Copy)", orig.label.trim())
+        };
+
+        let duplicated = Journey {
+            id: Uuid::new_v4().to_string(),
+            label: copy_label,
+            train_number: orig.train_number,
+            train_name: orig.train_name,
+            from: orig.from,
+            to: orig.to,
+            journey_date: orig.journey_date,
+            origin_departure_date: orig.origin_departure_date,
+            origin_departure_time: orig.origin_departure_time,
+            boarding_station: orig.boarding_station,
+            boarding_date: orig.boarding_date,
+            origin_date_confirmed: false,
+            route_confirmed: false,
+            travel_class: orig.travel_class,
+            passengers: orig
+                .passengers
+                .into_iter()
+                .map(|mut p| {
+                    p.id = Uuid::new_v4().to_string();
+                    p
+                })
+                .collect(),
+            automatic_mode: false,
+            lead_time_minutes: orig.lead_time_minutes,
+            created_at: now.timestamp_millis(),
+        };
+
+        self.save_journey_and_schedule(&duplicated)?;
+        Ok(duplicated)
     }
 
     pub fn open_official_irctc_manual(&self) -> Result<(), String> {
@@ -1460,5 +1517,67 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(updated.status, ScheduleStatus::ActionNeeded);
+    }
+
+    #[test]
+    fn duplicate_journey_creates_unarmed_copy_without_touching_original() {
+        let storage = Storage::open_in_memory().expect("db");
+        let orig = test_journey();
+        let notifier = Arc::new(MockNotifier::new(false));
+        let opener = Arc::new(MockOpener::new(false));
+        let svc = SchedulerService::new(storage.clone(), notifier, opener);
+
+        svc.save_journey_and_schedule(&orig).expect("save orig");
+        let copy = svc.duplicate_journey(&orig.id).expect("duplicate");
+
+        assert_ne!(copy.id, orig.id);
+        assert!(copy.label.contains("(Copy)"));
+        assert!(!copy.automatic_mode);
+        assert!(!copy.origin_date_confirmed);
+        assert!(!copy.route_confirmed);
+
+        // Original remains armed & untouched
+        let orig_job = storage
+            .get_schedule_job(&format!("job-{}", orig.id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(orig_job.status, ScheduleStatus::Scheduled);
+        let copy_job = storage
+            .get_schedule_job(&format!("job-{}", copy.id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(copy_job.status, ScheduleStatus::Disabled);
+    }
+
+    #[test]
+    fn notifications_disabled_setting_suppresses_os_toast_but_opens_browser() {
+        let storage = Storage::open_in_memory().expect("db");
+        storage
+            .set_bool_setting(SETTING_NOTIFICATIONS_ENABLED, false)
+            .expect("disable notifications");
+        let j = test_journey();
+        let notifier = Arc::new(MockNotifier::new(false));
+        let opener = Arc::new(MockOpener::new(false));
+        let svc = SchedulerService::new(storage.clone(), notifier.clone(), opener.clone());
+
+        svc.save_journey_and_schedule(&j).expect("save");
+        let at_trigger = SchedulerService::ist_from_ymdhms(2027, 3, 9, 9, 50, 0).unwrap();
+        svc.tick_at(at_trigger);
+
+        assert_eq!(notifier.notify_count.load(Ordering::SeqCst), 0);
+        assert_eq!(opener.open_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn readiness_updates_when_journey_is_edited() {
+        use crate::journey::evaluate_journey_readiness;
+        let mut j = test_journey();
+        j.origin_date_confirmed = false;
+        j.route_confirmed = false;
+        assert!(!evaluate_journey_readiness(&j).is_ready);
+
+        j.origin_date_confirmed = true;
+        j.route_confirmed = true;
+        assert!(evaluate_journey_readiness(&j).is_ready);
     }
 }
