@@ -729,17 +729,40 @@ mod tests {
         assert!(report.is_ready);
         assert!(report.blocking_reasons.is_empty());
 
-        let mut not_ready = sample_journey();
-        not_ready.passengers.clear();
-        not_ready.origin_date_confirmed = false;
-        not_ready.route_confirmed = false;
-        not_ready.travel_class = TravelClass::FirstAc;
-        let blocked = evaluate_journey_readiness(&not_ready);
-        assert!(!blocked.is_ready);
-        assert_eq!(blocked.blocking_reasons.len(), 4);
+        // Manual-mode journey with 4 readiness blockers: passengers, tatkalClass, originDate, routeConfirmed
+        let mut not_ready_manual = sample_journey();
+        not_ready_manual.automatic_mode = false;
+        not_ready_manual.passengers.clear();
+        not_ready_manual.origin_date_confirmed = false;
+        not_ready_manual.route_confirmed = false;
+        not_ready_manual.travel_class = TravelClass::FirstAc;
+        let blocked_manual = evaluate_journey_readiness(&not_ready_manual);
+        assert!(!blocked_manual.is_ready);
+        assert_eq!(blocked_manual.blocking_reasons.len(), 4);
+        let failed_keys: Vec<&str> = blocked_manual
+            .checks
+            .iter()
+            .filter(|c| !c.passed)
+            .map(|c| c.key.as_str())
+            .collect();
+        assert_eq!(
+            failed_keys,
+            vec!["passengers", "tatkalClass", "originDate", "routeConfirmed"]
+        );
+
+        // Automatic-mode journey with 1A also fails base validate_journey (journeyFields) -> 5 blockers
+        let mut not_ready_auto = not_ready_manual;
+        not_ready_auto.automatic_mode = true;
+        let blocked_auto = evaluate_journey_readiness(&not_ready_auto);
+        assert!(!blocked_auto.is_ready);
+        assert_eq!(blocked_auto.blocking_reasons.len(), 5);
 
         // Verify passenger PII never appears in readiness report strings
-        let joined = blocked.blocking_reasons.join(" ");
+        let joined = format!(
+            "{} {}",
+            blocked_manual.blocking_reasons.join(" "),
+            blocked_auto.blocking_reasons.join(" ")
+        );
         assert!(!joined.contains("Aarav Sharma"));
     }
 }
