@@ -133,7 +133,8 @@ impl Storage {
                 city TEXT NOT NULL,
                 state TEXT NOT NULL,
                 source TEXT NOT NULL,
-                dataset_version TEXT NOT NULL
+                dataset_version TEXT NOT NULL,
+                verified INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS train_routes_cache (
@@ -160,16 +161,27 @@ impl Storage {
             }
         }
 
+        let has_station_verified: bool = tx
+            .prepare("SELECT 1 FROM pragma_table_info('stations') WHERE name = 'verified'")?
+            .exists([])?;
+        if !has_station_verified {
+            tx.execute(
+                "ALTER TABLE stations ADD COLUMN verified INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO stations (code, name, city, state, source, dataset_version)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "INSERT INTO stations (code, name, city, state, source, dataset_version, verified)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(code) DO UPDATE SET
                     name = excluded.name,
                     city = excluded.city,
                     state = excluded.state,
                     source = excluded.source,
-                    dataset_version = excluded.dataset_version",
+                    dataset_version = excluded.dataset_version,
+                    verified = excluded.verified",
             )?;
             for st in &stations {
                 stmt.execute(params![
@@ -178,7 +190,8 @@ impl Storage {
                     st.city,
                     st.state,
                     st.source,
-                    st.dataset_version
+                    st.dataset_version,
+                    i32::from(st.verified)
                 ])?;
             }
         }
@@ -611,7 +624,7 @@ impl Storage {
     ) -> Result<Vec<StationRecord>, StorageError> {
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
         let mut stmt = conn.prepare(
-            "SELECT code, name, city, state, source, dataset_version
+            "SELECT code, name, city, state, source, dataset_version, verified
              FROM stations
              ORDER BY code ASC",
         )?;
@@ -623,7 +636,7 @@ impl Storage {
                 state: row.get(3)?,
                 source: row.get(4)?,
                 dataset_version: row.get(5)?,
-                verified: true,
+                verified: row.get::<_, i32>(6)? != 0,
             })
         })?;
         let mut all = Vec::new();
@@ -895,6 +908,32 @@ mod tests {
             .expect("cached exists");
         assert_eq!(cached.origin_station, "HWH");
         assert_eq!(cached.destination_station, "NDLS");
+    }
+
+    #[test]
+    fn stations_preserve_unverified_status_across_reopen() {
+        let db_path = std::env::temp_dir().join(format!(
+            "tatkalx_station_verified_{}.sqlite3",
+            uuid::Uuid::new_v4()
+        ));
+
+        {
+            let store = Storage::open(&db_path).expect("open db");
+            let all = store.search_stations("", 100).expect("search all");
+            assert_eq!(all.len(), 60);
+            assert!(all.iter().all(|s| !s.verified));
+        }
+
+        {
+            let reopened = Storage::open(&db_path).expect("reopen db");
+            let ndls = reopened.search_stations("NDLS", 5).expect("search ndls");
+            assert_eq!(ndls.len(), 1);
+            assert!(!ndls[0].verified);
+        }
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("sqlite3-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("sqlite3-shm"));
     }
 
     #[test]
