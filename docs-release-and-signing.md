@@ -28,3 +28,16 @@ Use **synthetic test data only** (never real passenger PII):
 3. **Verify Persistence**: Close TatkalX completely (`Quit`) and reopen. Confirm the journey, passengers, and settings (`notificationsEnabled`, `closeToTray`, `startMinimized`) are intact.
 4. **Test Upgrade**: Bump version (e.g., `0.1.0` → `0.1.1` in a test build), run the new installer over the existing installation, and launch TatkalX. Confirm `%APPDATA%\com.tatkalx.desktop\tatkalx.sqlite3` is preserved and DPAPI passenger data decrypts cleanly.
 5. **Test Uninstall**: Uninstall TatkalX from Windows *Settings → Apps → Installed apps*. Verify binaries and shortcuts are removed while `%APPDATA%\com.tatkalx.desktop\` remains intact unless manually removed.
+
+## 5. SQLite Backup & Recovery
+- **Creating a Backup**: Open **Automation → Database Backup & Recovery → Create Backup**. TatkalX uses SQLite's online backup API (`rusqlite::backup::Backup`) to write a staged `.sqlite3` file, runs `PRAGMA integrity_check` and schema validation, and only then moves it into `%APPDATA%\com.tatkalx.desktop\backups\tatkalx-backup-YYYYMMDD-HHMMSS.sqlite3`.
+- **DPAPI Portability**: Passenger rosters remain DPAPI-encrypted inside backups (`dpapi:...`). A backup **cannot decrypt passenger rosters on a different Windows user account** or different Windows machine; TatkalX surfaces a DPAPI warning if any rows are unreadable on the current account.
+- **Restoring Safely**: Selecting **Restore** validates the backup file, tests schema migration in a temporary staging file, creates an automatic `pre-restore-*.sqlite3` safety backup of current live data, restores the database, and reconciles schedules without auto-launching missed jobs.
+
+## 6. Beta Release Notes Template & Troubleshooting
+- **Release Notes Template**:
+  - Version (`0.1.0-beta`), target platform (`Windows x64`), installer artifacts (`.exe` NSIS / `.msi` WiX, unsigned), verified CI checks, highlights, and known limitations (offline reference train data, user-controlled IRCTC login/CAPTCHA/OTP/payment, machine must remain awake).
+- **Troubleshooting**:
+  - *SmartScreen warning*: Expected for unsigned beta installers until an Authenticode certificate is configured.
+  - *Schedule marked Missed*: Machine was asleep, shut down, or TatkalX was closed past the Tatkal opening window; use manual **Open IRCTC** if still needed.
+  - *DPAPI Warning on restore*: Backup was created under a different Windows user account; re-enter passenger details under the current account.

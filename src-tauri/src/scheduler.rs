@@ -1580,4 +1580,76 @@ mod tests {
         j.route_confirmed = true;
         assert!(evaluate_journey_readiness(&j).is_ready);
     }
+
+    #[test]
+    fn end_to_end_workflow_from_creation_to_preparation_and_manual_completion() {
+        use crate::journey::evaluate_journey_readiness;
+
+        let storage = Storage::open_in_memory().expect("db");
+        let mut j = test_journey();
+        assert!(evaluate_journey_readiness(&j).is_ready);
+        j.automatic_mode = true;
+
+        let notifier = Arc::new(MockNotifier::new(false));
+        let opener = Arc::new(MockOpener::new(false));
+        let svc = SchedulerService::new(storage.clone(), notifier.clone(), opener.clone());
+
+        let job = svc.save_journey_and_schedule(&j).expect("schedule job");
+        assert_eq!(job.status, ScheduleStatus::Scheduled);
+
+        // Advance to trigger window (09:50 IST on 2027-03-09 for 10:00 AM AC Tatkal)
+        let trigger_ist = SchedulerService::ist_from_ymdhms(2027, 3, 9, 9, 50, 0).unwrap();
+        svc.tick_at(trigger_ist);
+
+        assert_eq!(opener.open_count.load(Ordering::SeqCst), 1);
+        let active = storage
+            .get_schedule_job(&job.id)
+            .unwrap()
+            .expect("job exists");
+        assert_eq!(active.status, ScheduleStatus::ActionNeeded);
+
+        // User completes IRCTC login/CAPTCHA/OTP/payment manually and marks prep done
+        svc.complete_job(&job.id).expect("complete prep");
+        let finished = storage
+            .get_schedule_job(&job.id)
+            .unwrap()
+            .expect("job exists");
+        assert_eq!(finished.status, ScheduleStatus::Completed);
+
+        // Verify activity logs contain no passenger PII
+        let logs = storage.list_activity(50).expect("logs");
+        assert!(!logs.is_empty());
+        for entry in &logs {
+            assert!(!entry.message.contains("Riya"));
+            assert!(!entry.message.contains("Sen"));
+        }
+    }
+
+    #[test]
+    fn overlapping_schedules_execute_independently_without_corrupting_state() {
+        let storage = Storage::open_in_memory().expect("db");
+        let j1 = test_journey();
+        let mut j2 = test_journey();
+        j2.id = "j-sched-2".to_string();
+        j2.train_number = "12951".to_string();
+        j2.train_name = "Mumbai Rajdhani".to_string();
+        j2.from = "MMCT".to_string();
+
+        let notifier = Arc::new(MockNotifier::new(false));
+        let opener = Arc::new(MockOpener::new(false));
+        let svc = SchedulerService::new(storage.clone(), notifier, opener.clone());
+
+        let job1 = svc.save_journey_and_schedule(&j1).expect("save j1");
+        let job2 = svc.save_journey_and_schedule(&j2).expect("save j2");
+
+        let trigger_ist = SchedulerService::ist_from_ymdhms(2027, 3, 9, 9, 50, 0).unwrap();
+        svc.tick_at(trigger_ist);
+
+        // Both jobs ran their preparation pass without corrupting each other
+        assert_eq!(opener.open_count.load(Ordering::SeqCst), 2);
+        let s1 = storage.get_schedule_job(&job1.id).unwrap().unwrap();
+        let s2 = storage.get_schedule_job(&job2.id).unwrap().unwrap();
+        assert_eq!(s1.status, ScheduleStatus::ActionNeeded);
+        assert_eq!(s2.status, ScheduleStatus::ActionNeeded);
+    }
 }

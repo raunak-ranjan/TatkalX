@@ -240,3 +240,38 @@ export type AutomationSnapshot = {
   settings: AppSettings;
   providerMetadata: ProviderMetadata;
 };
+
+export type BackupMetadata = {
+  fileName: string;
+  path: string;
+  sizeBytes: number;
+  schemaVersion: number;
+  journeyCount: number;
+  jobCount: number;
+  activityCount: number;
+  dpapiCompatible: boolean;
+  unreadableJourneys: number;
+  dpapiWarning?: string | null;
+  integrityOk: boolean;
+};
+
+export type BackupSummary = {
+  path: string;
+  fileName: string;
+  sizeBytes: number;
+  schemaVersion: number;
+  journeyCount: number;
+  jobCount: number;
+  activityCount: number;
+  createdAtIst: string;
+  dpapiNote: string;
+};
+
+export type RestoreSummary = {
+  restoredFrom: string;
+  safetyBackupPath: string;
+  journeyCount: number;
+  jobCount: number;
+  activityCount: number;
+  dpapiWarning?: string | null;
+};

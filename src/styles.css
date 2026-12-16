@@ -112,4 +112,14 @@
 .train-result-btn div{display:grid;gap:2px}
 .train-result-btn b{font-size:12px}
 .train-result-btn span{font:10px 'DM Mono';color:#8da0ba}
+.backup-list{display:grid;gap:8px}
+.backup-row{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;padding:10px 12px;border-radius:8px;border:1px solid #243349;background:#101a2a}
+.backup-meta{display:grid;gap:3px;min-width:0}
+.backup-meta b{font-size:12px;color:#e7eef8;overflow-wrap:anywhere}
+.backup-meta span{font:10px 'DM Mono';color:#8da0ba}
+.backup-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.confirm-modal{max-width:480px}
+.modal-actions{display:flex;justify-content:flex-end;gap:10px;margin-top:16px;flex-wrap:wrap}
+button:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible{outline:2px solid #7fb3ff;outline-offset:2px}
+.train-title b,.journey-card-top,.ops-card strong{overflow-wrap:anywhere}
 @media(max-width:750px){.settings-grid,.log-filters{grid-template-columns:1fr}.passenger-edit{grid-template-columns:20px 1fr 55px 28px}}

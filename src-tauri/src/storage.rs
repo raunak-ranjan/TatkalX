@@ -1,7 +1,10 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::backup::Backup;
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use serde::Serialize;
 use thiserror::Error;
 
 use crate::activity_log::{ActivityEntry, ActivityLevel};
@@ -25,6 +28,51 @@ pub enum StorageError {
     Journey(#[from] JourneyError),
     #[error("Storage lock poisoned")]
     LockPoisoned,
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("Backup/restore error: {0}")]
+    Backup(String),
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupMetadata {
+    pub file_name: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub schema_version: i64,
+    pub journey_count: usize,
+    pub job_count: usize,
+    pub activity_count: usize,
+    pub dpapi_compatible: bool,
+    pub unreadable_journeys: usize,
+    pub dpapi_warning: Option<String>,
+    pub integrity_ok: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupSummary {
+    pub path: String,
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub schema_version: i64,
+    pub journey_count: usize,
+    pub job_count: usize,
+    pub activity_count: usize,
+    pub created_at_ist: String,
+    pub dpapi_note: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreSummary {
+    pub restored_from: String,
+    pub safety_backup_path: String,
+    pub journey_count: usize,
+    pub job_count: usize,
+    pub activity_count: usize,
+    pub dpapi_warning: Option<String>,
 }
 
 #[derive(Clone)]
@@ -853,6 +901,314 @@ impl Storage {
         }
         Ok(items)
     }
+
+    pub fn create_backup(&self, dest_path: &Path) -> Result<BackupSummary, StorageError> {
+        let path_str = dest_path.to_string_lossy();
+        if path_str.trim().is_empty() {
+            return Err(StorageError::Backup("Backup path cannot be empty.".into()));
+        }
+        if dest_path.is_dir() {
+            return Err(StorageError::Backup(
+                "Backup path must be a file path, not a directory.".into(),
+            ));
+        }
+        if let Some(parent) = dest_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let tmp_name = format!(
+            "{}.tmp.{}",
+            dest_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("tatkalx_backup.sqlite3"),
+            uuid::Uuid::new_v4()
+        );
+        let staging_path = dest_path.with_file_name(tmp_name);
+
+        let backup_res = (|| -> Result<(), StorageError> {
+            let src_conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+            let mut dst_conn = Connection::open(&staging_path)?;
+            let backup = Backup::new(&src_conn, &mut dst_conn)?;
+            backup.run_to_completion(100, Duration::from_millis(10), None)?;
+            Ok(())
+        })();
+
+        if let Err(err) = backup_res {
+            let _ = std::fs::remove_file(&staging_path);
+            return Err(err);
+        }
+
+        let meta = match validate_backup_file(&staging_path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                let _ = std::fs::remove_file(&staging_path);
+                return Err(err);
+            }
+        };
+
+        if dest_path.exists() {
+            std::fs::remove_file(dest_path).map_err(|e| {
+                let _ = std::fs::remove_file(&staging_path);
+                StorageError::Io(e)
+            })?;
+        }
+        if let Err(err) = std::fs::rename(&staging_path, dest_path) {
+            let _ = std::fs::remove_file(&staging_path);
+            return Err(StorageError::Io(err));
+        }
+
+        let size_bytes = std::fs::metadata(dest_path)?.len();
+        let file_name = dest_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("tatkalx-backup.sqlite3")
+            .to_string();
+        let created_at_ist = ist_now().to_rfc3339();
+
+        let _ = self.insert_activity(&ActivityEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            timestamp_ist: created_at_ist.clone(),
+            timestamp_ms: ist_now().timestamp_millis(),
+            journey_id: None,
+            job_id: None,
+            level: ActivityLevel::Info,
+            action: "backup_created".into(),
+            state_transition: None,
+            success: true,
+            message: format!(
+                "Created SQLite backup '{}' ({} journeys, {} jobs).",
+                file_name, meta.journey_count, meta.job_count
+            ),
+        });
+
+        Ok(BackupSummary {
+            path: dest_path.to_string_lossy().to_string(),
+            file_name,
+            size_bytes,
+            schema_version: meta.schema_version,
+            journey_count: meta.journey_count,
+            job_count: meta.job_count,
+            activity_count: meta.activity_count,
+            created_at_ist,
+            dpapi_note: "Passenger records remain encrypted with Windows DPAPI (current Windows user account). Restoring on a different Windows account cannot decrypt DPAPI passenger payloads.".into(),
+        })
+    }
+
+    pub fn restore_from_backup(
+        &self,
+        backup_path: &Path,
+        safety_backup_dir: &Path,
+    ) -> Result<RestoreSummary, StorageError> {
+        let meta = validate_backup_file(backup_path)?;
+
+        // First test-restore into a temporary database file and run migrations to
+        // guarantee the backup is valid and upgradeable before touching live data.
+        let stage_path = std::env::temp_dir().join(format!(
+            "tatkalx_restore_stage_{}.sqlite3",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::copy(backup_path, &stage_path)?;
+        let stage_open_res = Storage::open(&stage_path);
+        if let Err(err) = stage_open_res {
+            let _ = std::fs::remove_file(&stage_path);
+            let _ = std::fs::remove_file(stage_path.with_extension("sqlite3-wal"));
+            let _ = std::fs::remove_file(stage_path.with_extension("sqlite3-shm"));
+            return Err(StorageError::Backup(format!(
+                "Backup failed staging migration check: {err}"
+            )));
+        }
+        drop(stage_open_res);
+
+        // Create a safety backup of current live data before overwriting.
+        std::fs::create_dir_all(safety_backup_dir)?;
+        let safety_name = format!("pre-restore-{}.sqlite3", ist_now().format("%Y%m%d-%H%M%S"));
+        let safety_path = safety_backup_dir.join(safety_name);
+        if let Err(err) = self.create_backup(&safety_path) {
+            let _ = std::fs::remove_file(&stage_path);
+            let _ = std::fs::remove_file(stage_path.with_extension("sqlite3-wal"));
+            let _ = std::fs::remove_file(stage_path.with_extension("sqlite3-shm"));
+            return Err(StorageError::Backup(format!(
+                "Failed to create pre-restore safety backup: {err}"
+            )));
+        }
+
+        let restore_res = (|| -> Result<(), StorageError> {
+            let stage_conn = Connection::open_with_flags(
+                &stage_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            let mut live_conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+            let backup = Backup::new(&stage_conn, &mut live_conn)?;
+            backup.run_to_completion(100, Duration::from_millis(10), None)?;
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_file(&stage_path);
+        let _ = std::fs::remove_file(stage_path.with_extension("sqlite3-wal"));
+        let _ = std::fs::remove_file(stage_path.with_extension("sqlite3-shm"));
+
+        restore_res?;
+
+        let now = ist_now();
+        let _ = self.insert_activity(&ActivityEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            timestamp_ist: now.to_rfc3339(),
+            timestamp_ms: now.timestamp_millis(),
+            journey_id: None,
+            job_id: None,
+            level: ActivityLevel::Info,
+            action: "backup_restored".into(),
+            state_transition: None,
+            success: true,
+            message: format!(
+                "Restored SQLite backup '{}' ({} journeys, {} jobs). Safety backup saved.",
+                meta.file_name, meta.journey_count, meta.job_count
+            ),
+        });
+
+        Ok(RestoreSummary {
+            restored_from: backup_path.to_string_lossy().to_string(),
+            safety_backup_path: safety_path.to_string_lossy().to_string(),
+            journey_count: meta.journey_count,
+            job_count: meta.job_count,
+            activity_count: meta.activity_count,
+            dpapi_warning: meta.dpapi_warning,
+        })
+    }
+}
+
+pub fn validate_backup_file(path: &Path) -> Result<BackupMetadata, StorageError> {
+    if !path.exists() || !path.is_file() {
+        return Err(StorageError::Backup(
+            "Backup file does not exist or is not a regular file.".into(),
+        ));
+    }
+    let size_bytes = std::fs::metadata(path)?.len();
+    if size_bytes < 100 {
+        return Err(StorageError::Backup(
+            "Backup file is too small to be a valid SQLite database.".into(),
+        ));
+    }
+
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open(path)?;
+        let mut header = [0u8; 16];
+        f.read_exact(&mut header)?;
+        if &header != b"SQLite format 3\0" {
+            return Err(StorageError::Backup(
+                "Invalid backup file: not a SQLite 3 database.".into(),
+            ));
+        }
+    }
+
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+
+    let integrity: String = conn
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .map_err(|e| StorageError::Backup(format!("Integrity check failed: {e}")))?;
+    if integrity.to_lowercase() != "ok" {
+        return Err(StorageError::Backup(format!(
+            "Backup failed SQLite integrity check: {integrity}"
+        )));
+    }
+
+    let schema_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if !(1..=4).contains(&schema_version) {
+        return Err(StorageError::Backup(format!(
+            "Unsupported backup schema version: {schema_version}"
+        )));
+    }
+
+    for table in ["journeys", "schedule_jobs", "activity_log", "app_settings"] {
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                params![table],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(StorageError::Backup(format!(
+                "Backup is missing required table '{table}'."
+            )));
+        }
+    }
+
+    let journey_count: usize =
+        conn.query_row("SELECT COUNT(*) FROM journeys", [], |r| r.get::<_, i64>(0))? as usize;
+    let job_count: usize = conn.query_row("SELECT COUNT(*) FROM schedule_jobs", [], |r| {
+        r.get::<_, i64>(0)
+    })? as usize;
+    let activity_count: usize = conn.query_row("SELECT COUNT(*) FROM activity_log", [], |r| {
+        r.get::<_, i64>(0)
+    })? as usize;
+
+    let mut stmt = conn.prepare("SELECT passengers_protected FROM journeys")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    let mut unreadable_journeys = 0usize;
+    for row in rows {
+        let protected = row?;
+        if unprotect_string(&protected).is_err() {
+            unreadable_journeys += 1;
+        }
+    }
+
+    let dpapi_compatible = unreadable_journeys == 0;
+    let dpapi_warning = if dpapi_compatible {
+        None
+    } else {
+        Some(format!(
+            "{unreadable_journeys} journey(s) have DPAPI-encrypted passenger data that cannot be decrypted on this Windows user account."
+        ))
+    };
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("tatkalx-backup.sqlite3")
+        .to_string();
+
+    Ok(BackupMetadata {
+        file_name,
+        path: path.to_string_lossy().to_string(),
+        size_bytes,
+        schema_version,
+        journey_count,
+        job_count,
+        activity_count,
+        dpapi_compatible,
+        unreadable_journeys,
+        dpapi_warning,
+        integrity_ok: true,
+    })
+}
+
+pub fn list_backups_in_dir(dir: &Path) -> Result<Vec<BackupMetadata>, StorageError> {
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut items: Vec<(std::time::SystemTime, BackupMetadata)> = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path: PathBuf = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("sqlite3") {
+            continue;
+        }
+        if let Ok(meta) = validate_backup_file(&path) {
+            let modified = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            items.push((modified, meta));
+        }
+    }
+    items.sort_by_key(|a| std::cmp::Reverse(a.0));
+    Ok(items.into_iter().map(|(_, m)| m).collect())
 }
 
 #[cfg(test)]
@@ -1492,5 +1848,89 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(db_path.with_extension("sqlite3-wal"));
         let _ = std::fs::remove_file(db_path.with_extension("sqlite3-shm"));
+    }
+
+    #[test]
+    fn backup_creation_validation_and_restore_preserves_encrypted_passengers() {
+        let base_dir =
+            std::env::temp_dir().join(format!("tatkalx_backup_suite_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base_dir).expect("mkdir");
+        let db_path = base_dir.join("live.sqlite3");
+        let backup_path = base_dir.join("tatkalx-backup-1.sqlite3");
+        let safety_dir = base_dir.join("safety");
+
+        let journey = make_journey();
+        let job = build_schedule_job(&journey, ist_now()).expect("build job");
+
+        let store = Storage::open(&db_path).expect("open live db");
+        store.upsert_journey(&journey).expect("save journey");
+        store.upsert_schedule_job(&job).expect("save job");
+
+        let summary = store.create_backup(&backup_path).expect("create backup");
+        assert_eq!(summary.journey_count, 1);
+        assert_eq!(summary.job_count, 1);
+        assert!(backup_path.exists());
+
+        // Verify backup does not contain plaintext passenger PII
+        let raw_backup = Connection::open(&backup_path).expect("raw backup");
+        let protected: String = raw_backup
+            .query_row(
+                "SELECT passengers_protected FROM journeys WHERE id = ?1",
+                params![journey.id],
+                |r| r.get(0),
+            )
+            .expect("raw row");
+        assert!(!protected.contains("Riya Sen"));
+        drop(raw_backup);
+
+        // Mutate live database by deleting the journey
+        store
+            .delete_journey(&journey.id)
+            .expect("delete live journey");
+        assert!(store.list_journeys().expect("list").is_empty());
+
+        // Restore from backup and verify safety backup + restored DPAPI passenger data
+        let restore = store
+            .restore_from_backup(&backup_path, &safety_dir)
+            .expect("restore");
+        assert_eq!(restore.journey_count, 1);
+        assert!(Path::new(&restore.safety_backup_path).exists());
+
+        let restored_journeys = store.list_journeys().expect("restored list");
+        assert_eq!(restored_journeys.len(), 1);
+        assert_eq!(restored_journeys[0].passengers[0].name, "Riya Sen");
+        assert_eq!(restored_journeys[0].passengers[0].berth, "Side Lower");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn corrupted_backup_is_rejected_and_preserves_live_database() {
+        let base_dir =
+            std::env::temp_dir().join(format!("tatkalx_corrupt_suite_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base_dir).expect("mkdir");
+        let db_path = base_dir.join("live.sqlite3");
+        let bad_backup = base_dir.join("corrupted.sqlite3");
+        let safety_dir = base_dir.join("safety");
+
+        let journey = make_journey();
+        let job = build_schedule_job(&journey, ist_now()).expect("build job");
+        let store = Storage::open(&db_path).expect("open live db");
+        store.upsert_journey(&journey).expect("save journey");
+        store.upsert_schedule_job(&job).expect("save job");
+
+        std::fs::write(&bad_backup, b"not a valid sqlite database at all").expect("write bad file");
+
+        assert!(validate_backup_file(&bad_backup).is_err());
+        assert!(store.restore_from_backup(&bad_backup, &safety_dir).is_err());
+        // Live database must remain completely intact
+        assert_eq!(store.list_journeys().expect("list").len(), 1);
+
+        // Passing a directory as backup destination must fail without creating anything
+        assert!(store.create_backup(&base_dir).is_err());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

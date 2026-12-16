@@ -1,8 +1,9 @@
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use tauri::menu::MenuItem;
-use tauri::{AppHandle, Manager, State, Wry};
+use tauri::{AppHandle, Emitter, Manager, State, Wry};
 use tauri_plugin_autostart::ManagerExt;
 
 use crate::activity_log::ActivityEntry;
@@ -11,13 +12,16 @@ use crate::journey::{
     evaluate_journey_readiness, validate_journey, validate_journey_against_route, Journey,
     JourneyReadinessReport, RouteValidationReport, RouteValidationStatus,
 };
-use crate::schedule::ScheduleJob;
+use crate::schedule::{ist_now, ScheduleJob};
 use crate::scheduler::{
     SchedulerService, SETTING_CLOSE_TO_TRAY, SETTING_NOTIFICATIONS_ENABLED, SETTING_START_MINIMIZED,
 };
 use crate::secure_store::protection_mode_label;
 use crate::stations::{station_dataset_provenance, StationSearchResponse};
-use crate::storage::Storage;
+use crate::storage::{
+    list_backups_in_dir, validate_backup_file, BackupMetadata, BackupSummary, RestoreSummary,
+    Storage,
+};
 use crate::train_provider::{
     lookup_with_fallback, search_with_fallback, FreshnessStatus, ProviderMetadata,
     TrainDataProvider, TrainLookupResponse, TrainSearchQuery, TrainSearchResponse,
@@ -349,4 +353,74 @@ pub fn hide_main_window(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub fn quit_app(app: AppHandle) {
     app.exit(0);
+}
+
+fn app_backups_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("backups");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+fn sanitize_backup_file_name(file_name: &str) -> Result<String, String> {
+    let trimmed = file_name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains(':')
+        || !trimmed.ends_with(".sqlite3")
+    {
+        return Err("Invalid backup file name.".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+#[tauri::command]
+pub fn create_database_backup(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<BackupSummary, String> {
+    let dir = app_backups_dir(&app)?;
+    let file_name = format!(
+        "tatkalx-backup-{}.sqlite3",
+        ist_now().format("%Y%m%d-%H%M%S")
+    );
+    let dest = dir.join(file_name);
+    let summary = state
+        .storage
+        .create_backup(&dest)
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("tatkalx:automation-updated", ());
+    Ok(summary)
+}
+
+#[tauri::command]
+pub fn list_database_backups(app: AppHandle) -> Result<Vec<BackupMetadata>, String> {
+    let dir = app_backups_dir(&app)?;
+    list_backups_in_dir(&dir).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn restore_database_backup(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    file_name: String,
+) -> Result<(RestoreSummary, AutomationSnapshot), String> {
+    let safe_name = sanitize_backup_file_name(&file_name)?;
+    let dir = app_backups_dir(&app)?;
+    let backup_path = dir.join(safe_name);
+    let _ = validate_backup_file(&backup_path).map_err(|e| e.to_string())?;
+    let summary = state
+        .storage
+        .restore_from_backup(&backup_path, &dir)
+        .map_err(|e| e.to_string())?;
+    state.scheduler.recover_on_startup_at(ist_now());
+    state.scheduler.notify_change();
+    let _ = app.emit("tatkalx:automation-updated", ());
+    let snapshot = build_snapshot(&app, &state)?;
+    Ok((summary, snapshot))
 }

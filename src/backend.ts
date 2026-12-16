@@ -3,8 +3,11 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { loadJourneys as loadLegacyJourneys, saveJourneys as saveLegacyJourneys } from "./storage";
 import type {
   AutomationSnapshot,
+  BackupMetadata,
+  BackupSummary,
   Journey,
   ProviderMetadata,
+  RestoreSummary,
   RouteValidationReport,
   ScheduleJob,
   StationSearchResponse,
@@ -343,4 +346,25 @@ export async function validateJourneyRouteNative(
     };
   }
   return invoke<RouteValidationReport>("validate_journey_route", { journey });
+}
+
+export async function createDatabaseBackupNative(): Promise<BackupSummary> {
+  if (!isTauriRuntime()) {
+    throw new Error("SQLite backup requires the Tauri desktop app.");
+  }
+  return invoke<BackupSummary>("create_database_backup");
+}
+
+export async function listDatabaseBackupsNative(): Promise<BackupMetadata[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<BackupMetadata[]>("list_database_backups");
+}
+
+export async function restoreDatabaseBackupNative(
+  fileName: string
+): Promise<[RestoreSummary, AutomationSnapshot]> {
+  if (!isTauriRuntime()) {
+    throw new Error("SQLite restore requires the Tauri desktop app.");
+  }
+  return invoke<[RestoreSummary, AutomationSnapshot]>("restore_database_backup", { fileName });
 }

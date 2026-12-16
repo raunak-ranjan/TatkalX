@@ -4,15 +4,18 @@ import {
   cancelScheduleJobNative,
   completeScheduleJobNative,
   computeIstOpeningPreview,
+  createDatabaseBackupNative,
   deleteJourneyNative,
   duplicateJourneyNative,
   hideMainWindowNative,
   isTauriRuntime,
+  listDatabaseBackupsNative,
   loadAutomationSnapshot,
   lookupTrainNative,
   normalizeJourney,
   openOfficialIrctcNowNative,
   quitAppNative,
+  restoreDatabaseBackupNative,
   runLatePreparationNative,
   saveJourneyNative,
   searchStationsNative,
@@ -25,6 +28,7 @@ import {
 } from "./backend";
 import type {
   AutomationSnapshot,
+  BackupMetadata,
   FreshnessStatus,
   Journey,
   JourneyReadinessReport,
@@ -207,11 +211,18 @@ export default function App() {
   const [logJourneyFilter, setLogJourneyFilter] = useState<string>("all");
   const [logLevelFilter, setLogLevelFilter] = useState<string>("all");
   const [logTypeFilter, setLogTypeFilter] = useState<string>("all");
+  const [backups, setBackups] = useState<BackupMetadata[]>([]);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [pendingRestore, setPendingRestore] = useState<BackupMetadata | null>(null);
 
   const refresh = useCallback(async () => {
     try {
-      const next = await loadAutomationSnapshot();
+      const [next, backupList] = await Promise.all([
+        loadAutomationSnapshot(),
+        listDatabaseBackupsNative(),
+      ]);
       setSnapshot(next);
+      setBackups(backupList);
       setSelected((prev) =>
         prev && next.journeys.some((j) => j.id === prev) ? prev : (next.journeys[0]?.id ?? null)
       );
@@ -244,6 +255,56 @@ export default function App() {
       return () => clearTimeout(t);
     }
   }, [notice]);
+
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        if (pendingRestore && !backupBusy) {
+          setPendingRestore(null);
+        } else if (modal) {
+          setModal(false);
+        }
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [modal, pendingRestore, backupBusy]);
+
+  async function handleCreateBackup() {
+    setBackupBusy(true);
+    try {
+      const summary = await createDatabaseBackupNative();
+      await refresh();
+      setNotice(
+        `Backup created: ${summary.fileName} (${summary.journeyCount} journeys, ${summary.jobCount} jobs).`
+      );
+    } catch (err) {
+      setNotice(`Backup failed: ${String(err)}`);
+    } finally {
+      setBackupBusy(false);
+    }
+  }
+
+  async function handleConfirmRestore() {
+    if (!pendingRestore) return;
+    const target = pendingRestore;
+    setBackupBusy(true);
+    try {
+      const [summary, nextSnapshot] = await restoreDatabaseBackupNative(target.fileName);
+      setSnapshot(nextSnapshot);
+      setPendingRestore(null);
+      await refresh();
+      setNotice(
+        summary.dpapiWarning
+          ? `Restored ${target.fileName} (safety backup saved). ${summary.dpapiWarning}`
+          : `Restored ${target.fileName} (${summary.journeyCount} journeys). Safety backup saved.`
+      );
+    } catch (err) {
+      setNotice(`Restore failed: ${String(err)}`);
+    } finally {
+      setBackupBusy(false);
+    }
+  }
 
   const journeys = snapshot.journeys;
   const jobs = snapshot.jobs;
@@ -1040,6 +1101,67 @@ export default function App() {
                 </div>
               </section>
 
+              <section className="provider-status-card" aria-label="Database backup and recovery">
+                <div className="provider-head">
+                  <div>
+                    <b>Database Backup &amp; Recovery</b>
+                    <p className="calc-note">
+                      Creates a validated SQLite online backup without exporting plaintext passenger
+                      data. Passenger payloads stay encrypted with Windows DPAPI for your current
+                      Windows user account — backups cannot decrypt passengers under a different
+                      Windows account.
+                    </p>
+                  </div>
+                  {isTauriRuntime() && (
+                    <button
+                      type="button"
+                      className="secondary-btn"
+                      disabled={backupBusy}
+                      onClick={() => void handleCreateBackup()}
+                    >
+                      {backupBusy ? "Working…" : "Create Backup"}
+                    </button>
+                  )}
+                </div>
+                {!isTauriRuntime() ? (
+                  <p className="calc-note">
+                    Database backup &amp; restore is available in the Tauri Windows desktop app.
+                  </p>
+                ) : backups.length === 0 ? (
+                  <p className="calc-note">No local SQLite backups created yet.</p>
+                ) : (
+                  <div className="backup-list">
+                    {backups.map((b) => (
+                      <div key={b.fileName} className="backup-row">
+                        <div className="backup-meta">
+                          <b>{b.fileName}</b>
+                          <span>
+                            v{b.schemaVersion} · {b.journeyCount} journeys · {b.jobCount} jobs ·{" "}
+                            {(b.sizeBytes / 1024).toFixed(1)} KB
+                          </span>
+                          {b.dpapiWarning && <small className="unverified-tag">{b.dpapiWarning}</small>}
+                        </div>
+                        <div className="backup-actions">
+                          <span
+                            className={`precision-badge ${b.dpapiCompatible ? "confirmed" : "estimated"}`}
+                          >
+                            {b.dpapiCompatible ? "DPAPI Compatible" : "DPAPI Warning"}
+                          </span>
+                          <button
+                            type="button"
+                            className="secondary-btn"
+                            disabled={backupBusy}
+                            onClick={() => setPendingRestore(b)}
+                          >
+                            Restore
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+
               <div className="section-row">
                 <div>
                   <h3>Priority journey</h3>
@@ -1226,6 +1348,67 @@ export default function App() {
                     Tatkal seat availability: {snapshot.providerMetadata.capabilities.supportsSeatAvailability ? "Available" : "Unavailable (User checks IRCTC)"}
                   </span>
                 </div>
+              </section>
+
+              <section className="provider-status-card" aria-label="Database backup and recovery">
+                <div className="provider-head">
+                  <div>
+                    <b>Database Backup &amp; Recovery</b>
+                    <p className="calc-note">
+                      Creates a validated SQLite online backup without exporting plaintext passenger
+                      data. Passenger payloads stay encrypted with Windows DPAPI for your current
+                      Windows user account — backups cannot decrypt passengers under a different
+                      Windows account.
+                    </p>
+                  </div>
+                  {isTauriRuntime() && (
+                    <button
+                      type="button"
+                      className="secondary-btn"
+                      disabled={backupBusy}
+                      onClick={() => void handleCreateBackup()}
+                    >
+                      {backupBusy ? "Working…" : "Create Backup"}
+                    </button>
+                  )}
+                </div>
+                {!isTauriRuntime() ? (
+                  <p className="calc-note">
+                    Database backup &amp; restore is available in the Tauri Windows desktop app.
+                  </p>
+                ) : backups.length === 0 ? (
+                  <p className="calc-note">No local SQLite backups created yet.</p>
+                ) : (
+                  <div className="backup-list">
+                    {backups.map((b) => (
+                      <div key={b.fileName} className="backup-row">
+                        <div className="backup-meta">
+                          <b>{b.fileName}</b>
+                          <span>
+                            v{b.schemaVersion} · {b.journeyCount} journeys · {b.jobCount} jobs ·{" "}
+                            {(b.sizeBytes / 1024).toFixed(1)} KB
+                          </span>
+                          {b.dpapiWarning && <small className="unverified-tag">{b.dpapiWarning}</small>}
+                        </div>
+                        <div className="backup-actions">
+                          <span
+                            className={`precision-badge ${b.dpapiCompatible ? "confirmed" : "estimated"}`}
+                          >
+                            {b.dpapiCompatible ? "DPAPI Compatible" : "DPAPI Warning"}
+                          </span>
+                          <button
+                            type="button"
+                            className="secondary-btn"
+                            disabled={backupBusy}
+                            onClick={() => setPendingRestore(b)}
+                          >
+                            Restore
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </section>
 
               <div className="section-row">
@@ -1503,13 +1686,23 @@ export default function App() {
             if (e.target === e.currentTarget) setModal(false);
           }}
         >
-          <div className="modal">
+          <div
+            className="modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="journey-modal-title"
+          >
             <div className="modal-head">
               <div>
                 <div className="eyebrow">{editing ? "UPDATE PRESET" : "NEW PRESET"}</div>
-                <h2>{editing ? "Edit journey" : "Create a journey"}</h2>
+                <h2 id="journey-modal-title">{editing ? "Edit journey" : "Create a journey"}</h2>
               </div>
-              <button className="close-btn" onClick={() => setModal(false)}>
+              <button
+                type="button"
+                className="close-btn"
+                aria-label="Close journey dialog"
+                onClick={() => setModal(false)}
+              >
                 ×
               </button>
             </div>
@@ -1867,7 +2060,74 @@ export default function App() {
           </div>
         </div>
       )}
-      {notice && <div className="toast">✓ &nbsp;{notice}</div>}
+      {pendingRestore && (
+        <div
+          className="modal-backdrop"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !backupBusy) setPendingRestore(null);
+          }}
+        >
+          <div
+            className="modal confirm-modal"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="restore-modal-title"
+          >
+            <div className="modal-head">
+              <div>
+                <div className="eyebrow">CONFIRM RESTORE</div>
+                <h2 id="restore-modal-title">Restore SQLite Backup?</h2>
+              </div>
+              <button
+                type="button"
+                className="close-btn"
+                aria-label="Close restore confirmation"
+                disabled={backupBusy}
+                onClick={() => setPendingRestore(null)}
+              >
+                ×
+              </button>
+            </div>
+            <p className="calc-note">
+              Restoring <b>{pendingRestore.fileName}</b> ({pendingRestore.journeyCount} journeys,{" "}
+              {pendingRestore.jobCount} jobs, {pendingRestore.activityCount} log entries) will
+              replace your current journeys, schedules, settings, and activity history.
+            </p>
+            <p className="calc-note">
+              TatkalX will automatically create a pre-restore safety backup of your current database
+              before applying this restore, and will re-evaluate restored schedules without launching
+              any missed jobs.
+            </p>
+            {pendingRestore.dpapiWarning && (
+              <div className="uncertainty-banner">{pendingRestore.dpapiWarning}</div>
+            )}
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="secondary-btn"
+                disabled={backupBusy}
+                onClick={() => setPendingRestore(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="primary-btn"
+                disabled={backupBusy}
+                onClick={() => void handleConfirmRestore()}
+              >
+                {backupBusy ? "Restoring…" : "Create Safety Backup & Restore"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {notice && (
+        <div className="toast" role="status" aria-live="polite">
+          ✓ &nbsp;{notice}
+        </div>
+      )}
     </div>
   );
 }

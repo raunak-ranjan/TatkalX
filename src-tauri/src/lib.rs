@@ -119,6 +119,9 @@ pub fn run() {
             commands::set_autostart_enabled,
             commands::hide_main_window,
             commands::quit_app,
+            commands::create_database_backup,
+            commands::list_database_backups,
+            commands::restore_database_backup,
         ])
         .run(tauri::generate_context!())
         .expect("error while running TatkalX");
