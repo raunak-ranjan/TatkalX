@@ -122,7 +122,7 @@ function statusLabel(status: ScheduleStatus): string {
     case "actionNeeded":
       return "Action needed";
     case "completed":
-      return "Completed";
+      return "Prep finished";
     case "missed":
       return "Missed";
     case "cancelled":
@@ -547,10 +547,17 @@ export default function App() {
   }
 
   async function completeJob(jobId: string) {
+    if (
+      !confirm(
+        "Mark preparation as finished?\n\nThis only closes TatkalX's preparation reminder — it does NOT confirm an IRCTC ticket booking or payment."
+      )
+    ) {
+      return;
+    }
     try {
       const next = await completeScheduleJobNative(jobId);
       setSnapshot(next);
-      setNotice("Marked as completed.");
+      setNotice("Preparation workflow marked as finished.");
     } catch (err) {
       setNotice(String(err));
     }
@@ -830,7 +837,7 @@ export default function App() {
                   ) : activeJob?.status === "actionNeeded" || activeJob?.status === "browserReady" ? (
                     <>
                       <button className="primary-btn" onClick={() => void completeJob(activeJob.id)}>
-                        Mark Completed
+                        Mark Prep Done
                       </button>
                       <button className="secondary-btn" onClick={() => void handleOpenIrctc()}>
                         Open IRCTC ↗
@@ -1188,7 +1195,7 @@ export default function App() {
                               className="primary-btn"
                               onClick={() => void completeJob(job.id)}
                             >
-                              Mark Completed
+                              Mark Prep Done
                             </button>
                           )}
                           {job && (status === "missed" || status === "failed") && (

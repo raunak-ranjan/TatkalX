@@ -1,49 +1,49 @@
 # TatkalX
 
-TatkalX is a Windows-first Tauri 2 desktop companion that automates permitted preparation around a Tatkal booking while keeping login, CAPTCHA/OTP, final submission, and payment strictly user-controlled.
+TatkalX is a Windows-first Tauri 2 desktop companion that automates permitted preparation around an Indian Railways Tatkal booking while keeping IRCTC login, CAPTCHA/OTP, final ticket submission, and payment strictly user-controlled.
 
-## Features (Milestone 1)
-- **Validated journey presets**: Train number, route, journey date, originating-station departure date/time, boarding station/date, travel class, lead time, and passenger profiles.
-- **IST scheduling (`Asia/Kolkata`)**: Calculates Tatkal opening times (10:00 AM IST for AC classes, 11:00 AM IST for non-AC classes, 1 day prior to the originating departure date) and marks calculations as **Confirmed** or **Estimated**.
-- **Native Rust background scheduler**: Persists enabled jobs in SQLite, uses bounded monotonic waits with wall-clock revalidation, prevents duplicate execution via idempotency keys, and recovers missed/interrupted jobs on restart.
-- **Safe preparation action**: At trigger time, emits an in-app event, sends a Windows desktop notification, brings TatkalX forward, and opens only the official IRCTC train-search page (`https://www.irctc.co.in/nget/train-search`).
-- **OS-backed local persistence**: Stores journeys and jobs in local SQLite (`tatkalx.sqlite3` in the Tauri app data directory) and protects passenger payloads using Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`).
-- **Tray & window lifecycle**: Closing the main window hides it to the system tray while schedules are active; explicit **Hide** and **Quit** controls are provided, along with an optional Windows startup toggle.
-- **Activity log**: Records every armed schedule, trigger, pause/resume, cancellation, skip, and error with IST timestamps.
+## Features
+- **Guided Dashboard & Readiness**: Shows the next scheduled Tatkal journey, live IST countdown, Automatic Mode status, browser readiness, journey readiness blockers, last preparation result, and a context-aware recommended action.
+- **Validated Journey & Passenger Presets**: 5-digit train number, route, journey date, originating-station departure date/time, optional boarding station/date, Tatkal class rules (`2A`, `3A`, `3E`, `CC` at `10:00 AM IST`; `SL`, `FC`, `2S` at `11:00 AM IST`; `1A` and `EC` excluded per official IRCTC Tatkal FAQ), and up to **4 passengers** per Tatkal PNR with berth preferences.
+- **Station & Train Reference Lookup**: Offline curated Indian Railways station directory (60 major stations, clearly marked `Reference Match` vs `Manual / Unverified`) and illustrative offline train fixtures (`12301`, `12951`, `12002`) with manual-entry fallback. **No live railway schedule provider is integrated yet.**
+- **Native Rust Scheduler (`Asia/Kolkata`)**: Persists schedules atomically in SQLite, uses bounded monotonic waits with wall-clock revalidation, prevents duplicate triggers via idempotency keys, and recovers interrupted/missed schedules on restart without auto-launching late.
+- **Safe Browser & Notification Actions**: Checks Windows default HTTPS browser readiness, suppresses duplicate launches within a 5-second cooldown, sends desktop notifications, brings TatkalX forward, and opens only `https://www.irctc.co.in/nget/train-search`.
+- **OS-Backed Local Persistence**: Stores journeys, schedules, settings, and filtered activity logs in `%APPDATA%\com.tatkalx.desktop\tatkalx.sqlite3` and encrypts passenger payloads with Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`).
+- **Windows Tray & Lifecycle Settings**: Persisted settings for desktop notifications, close-to-tray when schedules are active, start minimized to tray, and launch on Windows login.
 
-## Non-negotiable boundaries
-TatkalX does **not** automate IRCTC login, CAPTCHA, OTP, ticket submission, checkout, or payment. It does not bypass anti-bot controls, spoof fingerprints, or call undocumented IRCTC endpoints. Do not store IRCTC passwords, OTPs, UPI PINs, card details, or Aadhaar numbers.
-
-## Requirements
-- Node.js 20+
-- Rust stable (`cargo`, `rustfmt`, `clippy`)
-- Windows build prerequisites for Tauri 2 (Microsoft C++ Build Tools and WebView2)
-
-## Permissions & Capabilities
-- `notification:default`: Windows desktop notifications when preparation triggers.
-- `opener:default`: Opens `https://www.irctc.co.in/nget/train-search` in the default browser.
-- `autostart:default`: Optional launch-on-Windows-login toggle.
+## How to Use
+1. **Create a journey**: Click **New journey**, enter a 5-digit train number (or click **Lookup** for offline reference trains), search **From** / **To** (and optional **Boarding**) stations, set dates, class, and up to 4 passengers.
+2. **Confirm origin date & route**: Confirm the train's **originating-station departure date** and manually confirm the **route** against official IRCTC.
+3. **Enable Automatic Mode**: Check **Enable Automatic Mode** and save. At trigger time, TatkalX notifies you, foregrounds the app, and opens `https://www.irctc.co.in/nget/train-search`.
+4. **Complete booking manually**: Perform IRCTC login, CAPTCHA/OTP, passenger selection, and payment approval yourself, then click **Mark Prep Done** to close the reminder.
 
 ## Known Limitations
-- **System sleep / shutdown / offline**: Windows sleep, hibernation, shutdown, network outages, or quitting TatkalX via **Quit** or the tray menu will prevent a scheduled trigger. Missed windows are marked `Missed` on restart and never auto-launch late.
-- **Schedule estimation**: Until live train schedule data is integrated, TatkalX relies on your confirmed originating-station departure date (or estimates from the journey date when omitted).
+- **Computer must stay on & awake**: Local scheduling runs only while TatkalX is running (including hidden in the system tray). Quitting TatkalX, Windows sleep/hibernation, shutdown, or network loss prevents scheduled triggers.
+- **Offline reference data only**: No live IRCTC or railway timetable API is connected; always confirm train schedules and originating departure dates against official IRCTC.
+- **Unsigned installers**: Until a trusted Windows Authenticode certificate is configured, locally or CI-built installers are unsigned and may trigger Windows SmartScreen warnings.
 
-## Run & Verify
+## Requirements & Build From Source
+- Node.js 20+
+- Rust stable (`x86_64-pc-windows-msvc`, `rustfmt`, `clippy`)
+- Windows build prerequisites for Tauri 2 (Microsoft C++ Build Tools, WebView2, and WiX Toolset / NSIS for installers)
+
 ```bash
 # Install frontend dependencies
-npm install
+npm ci
 
-# Run frontend typecheck + production build
+# Build frontend
 npm run build
 
-# Run Tauri desktop app in development
+# Run in Tauri desktop dev mode
 npm run tauri dev
 
-# Build Windows installer / release binary
+# Build unsigned Windows installers (NSIS .exe and MSI .msi)
 npm run tauri build
 
-# Run Rust tests, formatter check, and linter
-cargo test --manifest-path src-tauri/Cargo.toml
+# Run Rust formatting, linter, and test suite
 cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
 cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
+cargo test --manifest-path src-tauri/Cargo.toml
 ```
+
+See [docs-release-and-signing.md](docs-release-and-signing.md) for the release checklist, upgrade/uninstall data safety, code-signing setup, and manual installation test guide.

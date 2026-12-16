@@ -1,0 +1,30 @@
+# TatkalX Release Checklist, Upgrade Safety & Code-Signing Guide
+
+## 1. Application Data & Upgrade / Uninstall Safety
+- **Database Location**: Tauri stores `tatkalx.sqlite3` inside the per-user AppData directory (`%APPDATA%\com.tatkalx.desktop\tatkalx.sqlite3`).
+- **Passenger Encryption**: Passenger rosters are encrypted at rest with Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`) bound to the current Windows user account.
+- **Upgrades (NSIS & MSI)**: Upgrading TatkalX replaces application binaries in `%LOCALAPPDATA%\TatkalX` (NSIS `currentUser`) or `%ProgramFiles%\TatkalX` (MSI). It does **not** delete or overwrite `%APPDATA%\com.tatkalx.desktop\tatkalx.sqlite3`. Existing journeys, schedules, settings, and DPAPI-encrypted passenger data are preserved automatically, and SQLite schema migrations (`PRAGMA user_version`) run transactionally on first launch of the new version.
+- **Uninstall**: Uninstalling via Windows *Apps & Features* removes the TatkalX executable, shortcuts, and Windows startup entry (if disabled). User data in `%APPDATA%\com.tatkalx.desktop\` is preserved by default unless manually deleted by the user.
+
+## 2. Code-Signing Readiness
+- **Why Unsigned Installers Trigger SmartScreen**: Windows Defender SmartScreen and Windows Smart App Control warn or block unsigned `.exe` / `.msi` installers that lack an established Microsoft reputation or trusted Authenticode signature.
+- **Certificate Required**: A valid **Windows Authenticode Code Signing Certificate** (EV or OV from a Microsoft-trusted Root CA, or Azure Trusted Signing). Self-signed certificates must **never** be shipped to end users.
+- **Secret Storage & CI Consumption**:
+  - Store certificates/credentials only in **GitHub Actions Encrypted Secrets** (e.g., `WINDOWS_CERT_BASE64`, `WINDOWS_CERT_PASSWORD`, or Azure Trusted Signing OIDC secrets)—never in Git.
+  - Until a legitimate certificate is configured, `.github/workflows/release-windows.yml` builds **unsigned** NSIS and MSI bundles and uploads them as workflow artifacts without publishing a public GitHub Release.
+
+## 3. Pre-Release Checklist
+- [ ] `npm run build` passes with 0 TypeScript/Vite errors.
+- [ ] `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check` passes.
+- [ ] `cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings` passes with 0 warnings.
+- [ ] `cargo test --manifest-path src-tauri/Cargo.toml` passes all unit & integration tests on Windows.
+- [ ] `version` matches across `package.json`, `src-tauri/Cargo.toml`, and `src-tauri/tauri.conf.json` (`0.1.0`).
+- [ ] Manual install, upgrade, and uninstall test procedure completed (using synthetic passenger data only).
+
+## 4. Manual Installation, Upgrade & Uninstall Test Procedure
+Use **synthetic test data only** (never real passenger PII):
+1. **Fresh Install**: Run the generated NSIS `.exe` (or `.msi`) installer on a Windows 10/11 machine. Verify Start Menu / Desktop shortcuts and launch TatkalX.
+2. **Create Journey & Passengers**: Create a journey (e.g., `12301`, `HWH` → `NDLS`, class `3A`), add 1–2 synthetic passengers with berth preferences, confirm origin date and route, and save.
+3. **Verify Persistence**: Close TatkalX completely (`Quit`) and reopen. Confirm the journey, passengers, and settings (`notificationsEnabled`, `closeToTray`, `startMinimized`) are intact.
+4. **Test Upgrade**: Bump version (e.g., `0.1.0` → `0.1.1` in a test build), run the new installer over the existing installation, and launch TatkalX. Confirm `%APPDATA%\com.tatkalx.desktop\tatkalx.sqlite3` is preserved and DPAPI passenger data decrypts cleanly.
+5. **Test Uninstall**: Uninstall TatkalX from Windows *Settings → Apps → Installed apps*. Verify binaries and shortcuts are removed while `%APPDATA%\com.tatkalx.desktop\` remains intact unless manually removed.

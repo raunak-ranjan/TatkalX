@@ -757,7 +757,7 @@ impl SchedulerService {
             Some(job.id),
             ActivityLevel::Success,
             "job_completed",
-            "User marked booking preparation as completed.",
+            "User marked TatkalX preparation workflow as finished (not an IRCTC booking confirmation).",
         );
         self.notifier.emit_update(AutomationEventPayload {
             kind: "completed".to_string(),
