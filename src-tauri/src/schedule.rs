@@ -12,6 +12,7 @@ pub enum ScheduleStatus {
     Disabled,
     Scheduled,
     Preparing,
+    BrowserReady,
     ActionNeeded,
     Completed,
     Missed,

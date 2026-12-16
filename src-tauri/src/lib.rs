@@ -10,14 +10,14 @@ pub mod stations;
 pub mod storage;
 pub mod train_provider;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 
-use crate::browser::TauriUrlOpener;
+use crate::browser::{GuardedUrlOpener, TauriUrlOpener};
 use crate::commands::AppState;
 use crate::notifications::TauriNotifier;
 use crate::schedule::ScheduleStatus;
@@ -40,9 +40,12 @@ pub fn run() {
             let storage = Storage::open(&db_path)?;
 
             let notifier = Arc::new(TauriNotifier::new(app.handle().clone()));
-            let opener = Arc::new(TauriUrlOpener::new(app.handle().clone()));
+            let opener = Arc::new(GuardedUrlOpener::new(TauriUrlOpener::new(
+                app.handle().clone(),
+            )));
             let train_provider = Arc::new(ReferenceFixtureProvider);
             let scheduler = SchedulerService::new(storage.clone(), notifier, opener.clone());
+            let tray_pause_item = Arc::new(Mutex::new(None));
 
             scheduler.spawn_background_loop();
 
@@ -51,6 +54,7 @@ pub fn run() {
                 scheduler,
                 opener,
                 train_provider,
+                tray_pause_item,
             });
 
             setup_tray(app)?;
@@ -69,6 +73,7 @@ pub fn run() {
                                 j.status,
                                 ScheduleStatus::Scheduled
                                     | ScheduleStatus::Preparing
+                                    | ScheduleStatus::BrowserReady
                                     | ScheduleStatus::ActionNeeded
                             )
                         })
@@ -124,6 +129,9 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let menu = Menu::with_items(app, &[&show_item, &toggle_pause_item, &quit_item])?;
 
     let pause_item_handle = toggle_pause_item.clone();
+    if let Ok(mut guard) = app.state::<AppState>().tray_pause_item.lock() {
+        *guard = Some(toggle_pause_item.clone());
+    }
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)
         .tooltip("TatkalX — Journey Companion")

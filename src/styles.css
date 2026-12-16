@@ -81,3 +81,12 @@
 .route-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px}
 .route-chip{font:10px 'DM Mono';padding:3px 7px;border-radius:6px;background:#142033;border:1px solid #273952;color:#b8cbe0}
 .route-verify-row{margin-top:12px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+
+.dashboard-ops{display:grid;grid-template-columns:1fr 1fr;gap:13px;margin:0 0 28px}
+.ops-card{border:1px solid #202d41;background:#101827;border-radius:12px;padding:16px 18px;display:grid;gap:6px}
+.ops-card small{font:9px 'DM Mono';color:#8795ab;letter-spacing:1px}
+.ops-card strong{font:700 15px Manrope;color:#f0f4fa}
+.ops-card p{margin:0;font-size:11px;color:#8493aa;line-height:1.5}
+.ops-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:6px;align-items:center}
+.status-badge.browserReady{color:#b5f36b;border-color:#497538;background:#162819}
+@media(max-width:750px){.dashboard-ops{grid-template-columns:1fr}}

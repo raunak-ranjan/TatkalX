@@ -39,5 +39,13 @@ pub struct ActivityEntry {
     pub job_id: Option<String>,
     pub level: ActivityLevel,
     pub action: String,
+    #[serde(default)]
+    pub state_transition: Option<String>,
+    #[serde(default = "default_success")]
+    pub success: bool,
     pub message: String,
+}
+
+fn default_success() -> bool {
+    true
 }

@@ -183,14 +183,32 @@ impl SchedulerService {
             ),
         };
 
-        self.log_activity(
+        let (transition, success) = match job.status {
+            ScheduleStatus::Disabled => (Some("Scheduled -> Disabled"), true),
+            ScheduleStatus::Missed => (Some("Scheduled -> Missed"), false),
+            ScheduleStatus::Scheduled => (Some("Ready -> Scheduled"), true),
+            _ => (None, true),
+        };
+
+        self.log_transition(
             now,
             Some(journey.id.clone()),
             Some(job.id.clone()),
             level,
             action,
+            transition,
+            success,
             &msg,
         );
+        if job.status == ScheduleStatus::Scheduled {
+            let _ = self.notifier.notify_preparation(
+                &format!(
+                    "TatkalX: Scheduled {} {}",
+                    journey.train_number, journey.train_name
+                ),
+                &msg,
+            );
+        }
         self.notify_change();
     }
 
@@ -199,17 +217,22 @@ impl SchedulerService {
         let jobs = match self.storage.list_schedule_jobs() {
             Ok(j) => j,
             Err(e) => {
-                self.log_activity(
+                self.log_transition(
                     now_ist,
                     None,
                     None,
                     ActivityLevel::Error,
                     "startup_recovery_error",
+                    None,
+                    false,
                     &format!("Failed to load schedules on startup: {e}"),
                 );
                 return;
             }
         };
+
+        let mut recovered_missed = 0usize;
+        let mut active_scheduled = 0usize;
 
         for job in jobs {
             if job.status == ScheduleStatus::Preparing {
@@ -222,13 +245,35 @@ impl SchedulerService {
                     None,
                     now_ms,
                 );
-                self.log_activity(
+                self.log_transition(
                     now_ist,
                     Some(job.journey_id),
                     Some(job.id),
                     ActivityLevel::Warning,
                     "startup_recovery_preparing",
+                    Some("Preparing -> Missed"),
+                    false,
                     reason,
+                );
+                recovered_missed += 1;
+            } else if job.status == ScheduleStatus::BrowserReady {
+                let msg = "App restarted after IRCTC was opened; user action still required.";
+                let _ = self.storage.update_job_status(
+                    &job.id,
+                    ScheduleStatus::ActionNeeded,
+                    None,
+                    None,
+                    now_ms,
+                );
+                self.log_transition(
+                    now_ist,
+                    Some(job.journey_id),
+                    Some(job.id),
+                    ActivityLevel::Info,
+                    "startup_recovery_browser_ready",
+                    Some("BrowserReady -> ActionNeeded"),
+                    true,
+                    msg,
                 );
             } else if job.status == ScheduleStatus::Scheduled && now_ms > job.opening_timestamp_ms {
                 let reason = "Missed scheduled window while app was closed, sleeping, or offline.";
@@ -239,14 +284,44 @@ impl SchedulerService {
                     None,
                     now_ms,
                 );
-                self.log_activity(
+                self.log_transition(
                     now_ist,
                     Some(job.journey_id),
                     Some(job.id),
                     ActivityLevel::Warning,
                     "startup_recovery_missed",
+                    Some("Scheduled -> Missed"),
+                    false,
                     reason,
                 );
+                recovered_missed += 1;
+            } else if job.status == ScheduleStatus::Scheduled {
+                active_scheduled += 1;
+            }
+        }
+
+        if recovered_missed > 0 || active_scheduled > 0 {
+            let summary = format!(
+                "Startup recovery: {active_scheduled} active schedule(s) restored, {recovered_missed} missed."
+            );
+            self.log_transition(
+                now_ist,
+                None,
+                None,
+                if recovered_missed > 0 {
+                    ActivityLevel::Warning
+                } else {
+                    ActivityLevel::Info
+                },
+                "startup_recovery_completed",
+                None,
+                true,
+                &summary,
+            );
+            if recovered_missed > 0 {
+                let _ = self
+                    .notifier
+                    .notify_preparation("TatkalX: Missed Schedule on Startup", &summary);
             }
         }
     }
@@ -289,14 +364,19 @@ impl SchedulerService {
                     None,
                     now_ms,
                 );
-                self.log_activity(
+                self.log_transition(
                     now_ist,
                     Some(job.journey_id.clone()),
                     Some(job.id.clone()),
                     ActivityLevel::Warning,
                     "job_missed",
+                    Some("Scheduled -> Missed"),
+                    false,
                     reason,
                 );
+                let _ = self
+                    .notifier
+                    .notify_preparation("TatkalX: Schedule Missed", reason);
                 self.notifier.emit_update(AutomationEventPayload {
                     kind: "missed".to_string(),
                     job_id: Some(job.id),
@@ -439,6 +519,20 @@ impl SchedulerService {
             }
         };
 
+        self.log_transition(
+            now_ist,
+            Some(journey.id.clone()),
+            Some(job.id.clone()),
+            ActivityLevel::Info,
+            "preparation_started",
+            Some("Scheduled -> Preparing"),
+            true,
+            &format!(
+                "Preparation started for {} ({}) — {} -> {}.",
+                journey.train_number, journey.train_name, journey.from, journey.to
+            ),
+        );
+
         let title = format!(
             "TatkalX: {} {} ({})",
             journey.train_number,
@@ -451,23 +545,27 @@ impl SchedulerService {
         );
 
         if let Err(e) = self.notifier.notify_preparation(&title, &body) {
-            self.log_activity(
+            self.log_transition(
                 now_ist,
                 Some(journey.id.clone()),
                 Some(job.id.clone()),
                 ActivityLevel::Warning,
                 "notification_failed",
+                None,
+                false,
                 &format!("Desktop notification failed: {e}"),
             );
         }
 
         if let Err(e) = self.notifier.bring_app_forward() {
-            self.log_activity(
+            self.log_transition(
                 now_ist,
                 Some(journey.id.clone()),
                 Some(job.id.clone()),
                 ActivityLevel::Warning,
                 "foreground_failed",
+                None,
+                false,
                 &format!("Could not bring window forward: {e}"),
             );
         }
@@ -475,12 +573,14 @@ impl SchedulerService {
         // Abort safely if the user cancelled the job while notifications were running.
         if let Ok(Some(current)) = self.storage.get_schedule_job(&job.id) {
             if current.status != ScheduleStatus::Preparing {
-                self.log_activity(
+                self.log_transition(
                     now_ist,
                     Some(journey.id),
                     Some(job.id.clone()),
                     ActivityLevel::Warning,
                     "preparation_aborted_cancelled",
+                    Some("Preparing -> Cancelled"),
+                    false,
                     "Preparation aborted before opening IRCTC because job was cancelled.",
                 );
                 return;
@@ -489,19 +589,21 @@ impl SchedulerService {
 
         match self.opener.open_official_irctc() {
             Ok(()) => {
-                let transitioned = self
-                    .storage
-                    .finish_preparation_if_still_preparing(
-                        &job.id,
-                        ScheduleStatus::ActionNeeded,
-                        None,
-                        Some(now_ist.to_rfc3339()),
-                        now_ms,
-                    )
-                    .unwrap_or(false);
-                if !transitioned {
-                    return;
-                }
+                // Record BrowserReady -> ActionNeeded transition deterministically
+                let _ = self.storage.finish_preparation_if_still_preparing(
+                    &job.id,
+                    ScheduleStatus::BrowserReady,
+                    None,
+                    Some(now_ist.to_rfc3339()),
+                    now_ms,
+                );
+                let _ = self.storage.update_job_status(
+                    &job.id,
+                    ScheduleStatus::ActionNeeded,
+                    None,
+                    Some(now_ist.to_rfc3339()),
+                    now_ms,
+                );
                 let msg = if is_late_manual {
                     format!(
                         "Late preparation opened official IRCTC page for {} ({}). User action required.",
@@ -509,17 +611,29 @@ impl SchedulerService {
                     )
                 } else {
                     format!(
-                        "Prepared {} ({}) and opened official IRCTC page. User action required for login/CAPTCHA/payment.",
+                        "Official IRCTC page opened for {} ({}). User action required for login/CAPTCHA/payment.",
                         journey.train_number, journey.train_name
                     )
                 };
-                self.log_activity(
+                self.log_transition(
+                    now_ist,
+                    Some(journey.id.clone()),
+                    Some(job.id.clone()),
+                    ActivityLevel::Success,
+                    "browser_launch_succeeded",
+                    Some("Preparing -> BrowserReady -> ActionNeeded"),
+                    true,
+                    &msg,
+                );
+                self.log_transition(
                     now_ist,
                     Some(journey.id),
                     Some(job.id.clone()),
-                    ActivityLevel::Success,
-                    "preparation_triggered",
-                    &msg,
+                    ActivityLevel::Info,
+                    "preparation_completed",
+                    Some("BrowserReady -> ActionNeeded"),
+                    true,
+                    "Preparation completed; awaiting user login, CAPTCHA, and payment on IRCTC.",
                 );
                 self.notifier.emit_update(AutomationEventPayload {
                     kind: "actionNeeded".to_string(),
@@ -542,14 +656,19 @@ impl SchedulerService {
                 if !transitioned {
                     return;
                 }
-                self.log_activity(
+                self.log_transition(
                     now_ist,
                     Some(journey.id),
                     Some(job.id.clone()),
                     ActivityLevel::Error,
                     "open_url_failed",
+                    Some("Preparing -> Failed"),
+                    false,
                     &reason,
                 );
+                let _ = self
+                    .notifier
+                    .notify_preparation("TatkalX: Browser Launch Failed", &reason);
                 self.notifier.emit_update(AutomationEventPayload {
                     kind: "failed".to_string(),
                     job_id: Some(job.id.clone()),
@@ -577,13 +696,19 @@ impl SchedulerService {
             )
             .map_err(|e| e.to_string())?;
 
-        self.log_activity(
+        self.log_transition(
             now,
             Some(job.journey_id),
             Some(job.id),
             ActivityLevel::Warning,
             "job_cancelled",
+            Some("Active -> Cancelled"),
+            true,
             "Scheduled automation cancelled by user.",
+        );
+        let _ = self.notifier.notify_preparation(
+            "TatkalX: Schedule Cancelled",
+            "Scheduled automation was cancelled by user.",
         );
         self.notifier.emit_update(AutomationEventPayload {
             kind: "cancelled".to_string(),
@@ -676,6 +801,39 @@ impl SchedulerService {
         }
     }
 
+    pub fn open_official_irctc_manual(&self) -> Result<(), String> {
+        let now = ist_now();
+        match self.opener.open_official_irctc() {
+            Ok(()) => {
+                self.log_transition(
+                    now,
+                    None,
+                    None,
+                    ActivityLevel::Success,
+                    "manual_irctc_launch",
+                    None,
+                    true,
+                    "User opened official IRCTC train-search page manually.",
+                );
+                Ok(())
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                self.log_transition(
+                    now,
+                    None,
+                    None,
+                    ActivityLevel::Error,
+                    "manual_irctc_launch_failed",
+                    None,
+                    false,
+                    &msg,
+                );
+                Err(msg)
+            }
+        }
+    }
+
     fn log_activity(
         &self,
         now_ist: DateTime<Tz>,
@@ -683,6 +841,52 @@ impl SchedulerService {
         job_id: Option<String>,
         level: ActivityLevel,
         action: &str,
+        message: &str,
+    ) {
+        self.record_activity(
+            now_ist,
+            journey_id,
+            job_id,
+            level,
+            action,
+            None,
+            level != ActivityLevel::Error,
+            message,
+        );
+    }
+
+    fn log_transition(
+        &self,
+        now_ist: DateTime<Tz>,
+        journey_id: Option<String>,
+        job_id: Option<String>,
+        level: ActivityLevel,
+        action: &str,
+        state_transition: Option<&str>,
+        success: bool,
+        message: &str,
+    ) {
+        self.record_activity(
+            now_ist,
+            journey_id,
+            job_id,
+            level,
+            action,
+            state_transition,
+            success,
+            message,
+        );
+    }
+
+    fn record_activity(
+        &self,
+        now_ist: DateTime<Tz>,
+        journey_id: Option<String>,
+        job_id: Option<String>,
+        level: ActivityLevel,
+        action: &str,
+        state_transition: Option<&str>,
+        success: bool,
         message: &str,
     ) {
         let entry = ActivityEntry {
@@ -693,6 +897,8 @@ impl SchedulerService {
             job_id,
             level,
             action: action.to_string(),
+            state_transition: state_transition.map(str::to_string),
+            success,
             message: message.to_string(),
         };
         let _ = self.storage.insert_activity(&entry);
@@ -1109,5 +1315,164 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(db_path.with_extension("sqlite3-wal"));
         let _ = std::fs::remove_file(db_path.with_extension("sqlite3-shm"));
+    }
+
+    #[test]
+    fn successful_preparation_logs_transitions_and_never_logs_pii() {
+        let storage = Storage::open_in_memory().expect("db");
+        let mut j = test_journey();
+        j.passengers[0].name = "Sensitive Passenger Name".to_string();
+        let notifier = Arc::new(MockNotifier::new(false));
+        let opener = Arc::new(MockOpener::new(false));
+        let svc = SchedulerService::new(storage.clone(), notifier.clone(), opener.clone());
+
+        svc.save_journey_and_schedule(&j)
+            .expect("save and schedule");
+
+        let at_trigger = SchedulerService::ist_from_ymdhms(2027, 3, 9, 9, 50, 0).unwrap();
+        svc.tick_at(at_trigger);
+
+        assert_eq!(opener.open_count.load(Ordering::SeqCst), 1);
+        assert!(notifier.notify_count.load(Ordering::SeqCst) >= 2);
+
+        let logs = storage.list_activity(20).expect("logs");
+        assert!(logs.iter().any(|l| {
+            l.action == "schedule_armed"
+                && l.state_transition.as_deref() == Some("Ready -> Scheduled")
+                && l.success
+        }));
+        assert!(logs.iter().any(|l| {
+            l.action == "preparation_started"
+                && l.state_transition.as_deref() == Some("Scheduled -> Preparing")
+        }));
+        assert!(logs.iter().any(|l| {
+            l.action == "browser_launch_succeeded"
+                && l.state_transition.as_deref()
+                    == Some("Preparing -> BrowserReady -> ActionNeeded")
+                && l.success
+        }));
+        // Ensure passenger PII is never written to activity_log
+        assert!(logs
+            .iter()
+            .all(|l| !l.message.contains("Sensitive Passenger Name")));
+    }
+
+    #[test]
+    fn manual_irctc_open_logs_outcome_and_suppresses_duplicate_launch() {
+        use crate::browser::GuardedUrlOpener;
+        let storage = Storage::open_in_memory().expect("db");
+        let notifier = Arc::new(MockNotifier::new(false));
+        let inner_opener = MockOpener::new(false);
+        let guarded = Arc::new(GuardedUrlOpener::with_cooldown(
+            inner_opener,
+            Duration::from_secs(60),
+        ));
+        let svc = SchedulerService::new(storage.clone(), notifier, guarded);
+
+        assert!(svc.open_official_irctc_manual().is_ok());
+        assert!(svc.open_official_irctc_manual().is_err());
+
+        let logs = storage.list_activity(10).expect("logs");
+        assert!(logs
+            .iter()
+            .any(|l| l.action == "manual_irctc_launch" && l.success));
+        assert!(logs
+            .iter()
+            .any(|l| l.action == "manual_irctc_launch_failed" && !l.success));
+    }
+
+    #[test]
+    fn browser_ready_on_restart_recovers_to_action_needed_without_duplicate_launch() {
+        let db_path = std::env::temp_dir().join(format!(
+            "tatkalx_browser_ready_restart_{}.sqlite3",
+            uuid::Uuid::new_v4()
+        ));
+        let j = test_journey();
+        let created_at = SchedulerService::ist_from_ymdhms(2027, 3, 8, 12, 0, 0).unwrap();
+        let mut job = build_schedule_job(&j, created_at).expect("job");
+        job.status = ScheduleStatus::BrowserReady;
+        job.triggered_at = Some("2027-03-09T09:50:00+05:30".to_string());
+
+        {
+            let storage = Storage::open(&db_path).expect("open db");
+            storage.upsert_journey(&j).expect("save journey");
+            storage.upsert_schedule_job(&job).expect("save job");
+        }
+
+        let opener = Arc::new(MockOpener::new(false));
+        let notifier = Arc::new(MockNotifier::new(false));
+        {
+            let storage = Storage::open(&db_path).expect("reopen db");
+            let svc = SchedulerService::new(storage.clone(), notifier, opener.clone());
+            let after_restart = SchedulerService::ist_from_ymdhms(2027, 3, 9, 9, 52, 0).unwrap();
+            svc.recover_on_startup_at(after_restart);
+            svc.tick_at(after_restart);
+
+            let recovered = storage.get_schedule_job(&job.id).unwrap().unwrap();
+            assert_eq!(recovered.status, ScheduleStatus::ActionNeeded);
+            assert_eq!(opener.open_count.load(Ordering::SeqCst), 0);
+
+            let logs = storage.list_activity(10).expect("logs");
+            assert!(logs.iter().any(|l| {
+                l.action == "startup_recovery_browser_ready"
+                    && l.state_transition.as_deref() == Some("BrowserReady -> ActionNeeded")
+                    && l.success
+            }));
+        }
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("sqlite3-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("sqlite3-shm"));
+    }
+
+    #[test]
+    fn sleep_wake_past_opening_never_launches_late() {
+        let storage = Storage::open_in_memory().expect("db");
+        let j = test_journey();
+        storage.upsert_journey(&j).expect("save journey");
+        let created_at = SchedulerService::ist_from_ymdhms(2027, 3, 8, 12, 0, 0).unwrap();
+        let job = build_schedule_job(&j, created_at).expect("job");
+        storage.upsert_schedule_job(&job).expect("save job");
+
+        let clock = Arc::new(MockClock::new(
+            SchedulerService::ist_from_ymdhms(2027, 3, 9, 9, 45, 0).unwrap(),
+        ));
+        let opener = Arc::new(MockOpener::new(false));
+        let notifier = Arc::new(MockNotifier::new(false));
+        let svc =
+            SchedulerService::with_clock(storage.clone(), notifier, opener.clone(), clock.clone());
+
+        svc.tick_at(clock.now_ist());
+        // Simulate system sleep past 10:00 AM IST opening window -> wake at 10:15 AM IST
+        clock.set(SchedulerService::ist_from_ymdhms(2027, 3, 9, 10, 15, 0).unwrap());
+        svc.tick_at(clock.now_ist());
+
+        assert_eq!(opener.open_count.load(Ordering::SeqCst), 0);
+        let updated = storage.get_schedule_job(&job.id).unwrap().unwrap();
+        assert_eq!(updated.status, ScheduleStatus::Missed);
+        let logs = storage.list_activity(10).expect("logs");
+        assert!(logs.iter().any(|l| l.action == "sleep_wake_or_clock_jump"));
+        assert!(logs.iter().any(|l| l.action == "job_missed" && !l.success));
+    }
+
+    #[test]
+    fn notification_failure_does_not_prevent_browser_launch_or_scheduling() {
+        let storage = Storage::open_in_memory().expect("db");
+        let j = test_journey();
+        let notifier = Arc::new(MockNotifier::new(true)); // all notifications fail
+        let opener = Arc::new(MockOpener::new(false));
+        let svc = SchedulerService::new(storage.clone(), notifier, opener.clone());
+
+        svc.save_journey_and_schedule(&j)
+            .expect("scheduling succeeds even if notification fails");
+        let at_trigger = SchedulerService::ist_from_ymdhms(2027, 3, 9, 9, 50, 0).unwrap();
+        svc.tick_at(at_trigger);
+
+        assert_eq!(opener.open_count.load(Ordering::SeqCst), 1);
+        let updated = storage
+            .get_schedule_job(&format!("job-{}", j.id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.status, ScheduleStatus::ActionNeeded);
     }
 }

@@ -122,6 +122,8 @@ impl Storage {
                 job_id TEXT,
                 level TEXT NOT NULL,
                 action TEXT NOT NULL,
+                state_transition TEXT,
+                success INTEGER NOT NULL DEFAULT 1,
                 message TEXT NOT NULL
             );
 
@@ -171,6 +173,28 @@ impl Storage {
             )?;
         }
 
+        let has_state_transition: bool = tx
+            .prepare(
+                "SELECT 1 FROM pragma_table_info('activity_log') WHERE name = 'state_transition'",
+            )?
+            .exists([])?;
+        if !has_state_transition {
+            tx.execute(
+                "ALTER TABLE activity_log ADD COLUMN state_transition TEXT",
+                [],
+            )?;
+        }
+
+        let has_activity_success: bool = tx
+            .prepare("SELECT 1 FROM pragma_table_info('activity_log') WHERE name = 'success'")?
+            .exists([])?;
+        if !has_activity_success {
+            tx.execute(
+                "ALTER TABLE activity_log ADD COLUMN success INTEGER NOT NULL DEFAULT 1",
+                [],
+            )?;
+        }
+
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO stations (code, name, city, state, source, dataset_version, verified)
@@ -196,7 +220,7 @@ impl Storage {
             }
         }
 
-        tx.execute("PRAGMA user_version = 2", [])?;
+        tx.execute("PRAGMA user_version = 3", [])?;
         tx.commit()?;
         Ok(())
     }
@@ -712,8 +736,8 @@ impl Storage {
     pub fn insert_activity(&self, entry: &ActivityEntry) -> Result<(), StorageError> {
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
         conn.execute(
-            "INSERT INTO activity_log (id, timestamp_ist, timestamp_ms, journey_id, job_id, level, action, message)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO activity_log (id, timestamp_ist, timestamp_ms, journey_id, job_id, level, action, state_transition, success, message)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 entry.id,
                 entry.timestamp_ist,
@@ -722,6 +746,8 @@ impl Storage {
                 entry.job_id,
                 entry.level.as_str(),
                 entry.action,
+                entry.state_transition,
+                i32::from(entry.success),
                 entry.message,
             ],
         )?;
@@ -731,7 +757,7 @@ impl Storage {
     pub fn list_activity(&self, limit: usize) -> Result<Vec<ActivityEntry>, StorageError> {
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
         let mut stmt = conn.prepare(
-            "SELECT id, timestamp_ist, timestamp_ms, journey_id, job_id, level, action, message
+            "SELECT id, timestamp_ist, timestamp_ms, journey_id, job_id, level, action, state_transition, success, message
              FROM activity_log
              ORDER BY timestamp_ms DESC
              LIMIT ?1",
@@ -746,7 +772,9 @@ impl Storage {
                 job_id: row.get(4)?,
                 level: ActivityLevel::from_str_lossy(&level_str),
                 action: row.get(6)?,
-                message: row.get(7)?,
+                state_transition: row.get(7)?,
+                success: row.get::<_, i32>(8)? != 0,
+                message: row.get(9)?,
             })
         })?;
         let mut items = Vec::new();
@@ -1089,5 +1117,72 @@ mod tests {
                 },
             )
         }
+    }
+
+    #[test]
+    fn v2_to_v3_migration_preserves_existing_activity_logs() {
+        let db_path =
+            std::env::temp_dir().join(format!("tatkalx_v2_to_v3_{}.sqlite3", uuid::Uuid::new_v4()));
+
+        {
+            let conn = Connection::open(&db_path).expect("open v2 db");
+            conn.execute_batch(
+                "
+                CREATE TABLE journeys (
+                    id TEXT PRIMARY KEY,
+                    label TEXT NOT NULL,
+                    train_number TEXT NOT NULL,
+                    train_name TEXT NOT NULL,
+                    from_station TEXT NOT NULL,
+                    to_station TEXT NOT NULL,
+                    journey_date TEXT NOT NULL,
+                    origin_departure_date TEXT,
+                    origin_departure_time TEXT,
+                    boarding_station TEXT,
+                    boarding_date TEXT,
+                    origin_date_confirmed INTEGER NOT NULL DEFAULT 0,
+                    route_confirmed INTEGER NOT NULL DEFAULT 0,
+                    travel_class TEXT NOT NULL,
+                    passengers_protected TEXT NOT NULL,
+                    automatic_mode INTEGER NOT NULL DEFAULT 0,
+                    lead_time_minutes INTEGER NOT NULL DEFAULT 10,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE activity_log (
+                    id TEXT PRIMARY KEY,
+                    timestamp_ist TEXT NOT NULL,
+                    timestamp_ms INTEGER NOT NULL,
+                    journey_id TEXT,
+                    job_id TEXT,
+                    level TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    message TEXT NOT NULL
+                );
+                INSERT INTO activity_log (id, timestamp_ist, timestamp_ms, journey_id, job_id, level, action, message)
+                VALUES ('a-v2', '2026-12-16T08:00:00+05:30', 1700000000000, 'j-1', 'job-1', 'info', 'schedule_armed', 'Armed in v2');
+                PRAGMA user_version = 2;
+                ",
+            )
+            .expect("create v2 schema");
+        }
+
+        {
+            let store = Storage::open(&db_path).expect("upgrade v2 -> v3");
+            let logs = store.list_activity(10).expect("list activity");
+            assert_eq!(logs.len(), 1);
+            assert_eq!(logs[0].id, "a-v2");
+            assert_eq!(logs[0].state_transition, None);
+            assert!(logs[0].success);
+
+            let conn = store.conn.lock().expect("lock");
+            let ver: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .expect("user_version");
+            assert_eq!(ver, 3);
+        }
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("sqlite3-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("sqlite3-shm"));
     }
 }

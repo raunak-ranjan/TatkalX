@@ -400,6 +400,132 @@ pub fn validate_journey_against_route(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadinessCheck {
+    pub key: String,
+    pub label: String,
+    pub passed: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JourneyReadinessReport {
+    pub journey_id: String,
+    pub is_ready: bool,
+    pub checks: Vec<ReadinessCheck>,
+    pub blocking_reasons: Vec<String>,
+}
+
+/// Evaluates whether a saved journey is fully ready for Automatic Mode Tatkal preparation.
+/// Never includes passenger PII in `detail` or `blocking_reasons`.
+pub fn evaluate_journey_readiness(journey: &Journey) -> JourneyReadinessReport {
+    let mut checks = Vec::new();
+    let mut blocking_reasons = Vec::new();
+
+    let base_valid = validate_journey(journey);
+    let fields_ok = base_valid.is_ok();
+    let fields_detail = match &base_valid {
+        Ok(()) => "Train number, stations, dates, and passenger fields are valid.".to_string(),
+        Err(e) => e.to_string(),
+    };
+    if !fields_ok {
+        blocking_reasons.push(fields_detail.clone());
+    }
+    checks.push(ReadinessCheck {
+        key: "journeyFields".to_string(),
+        label: "Journey & passenger validation".to_string(),
+        passed: fields_ok,
+        detail: fields_detail,
+    });
+
+    let pax_ok =
+        !journey.passengers.is_empty() && journey.passengers.len() <= MAX_TATKAL_PASSENGERS;
+    let pax_detail = if journey.passengers.is_empty() {
+        "Add at least 1 passenger before booking.".to_string()
+    } else if journey.passengers.len() > MAX_TATKAL_PASSENGERS {
+        format!("Maximum {MAX_TATKAL_PASSENGERS} passengers allowed per Tatkal PNR.")
+    } else {
+        format!("{} passenger(s) configured.", journey.passengers.len())
+    };
+    if !pax_ok {
+        blocking_reasons.push(pax_detail.clone());
+    }
+    checks.push(ReadinessCheck {
+        key: "passengers".to_string(),
+        label: "Passenger roster (1-4)".to_string(),
+        passed: pax_ok,
+        detail: pax_detail,
+    });
+
+    let class_ok = journey.travel_class.supports_tatkal();
+    let class_detail = if class_ok {
+        format!(
+            "Class {} supports ordinary Tatkal.",
+            journey.travel_class.code()
+        )
+    } else {
+        format!(
+            "Class {} does not support ordinary Tatkal scheduling.",
+            journey.travel_class.code()
+        )
+    };
+    if !class_ok {
+        blocking_reasons.push(class_detail.clone());
+    }
+    checks.push(ReadinessCheck {
+        key: "tatkalClass".to_string(),
+        label: "Tatkal class eligibility".to_string(),
+        passed: class_ok,
+        detail: class_detail,
+    });
+
+    let origin_ok = journey
+        .origin_departure_date
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+        && journey.origin_date_confirmed;
+    let origin_detail = if origin_ok {
+        "Originating-station departure date confirmed.".to_string()
+    } else {
+        "Confirm the train's originating-station departure date.".to_string()
+    };
+    if !origin_ok {
+        blocking_reasons.push(origin_detail.clone());
+    }
+    checks.push(ReadinessCheck {
+        key: "originDate".to_string(),
+        label: "Originating departure date".to_string(),
+        passed: origin_ok,
+        detail: origin_detail,
+    });
+
+    let route_ok = journey.route_confirmed;
+    let route_detail = if route_ok {
+        "Train route verified or manually confirmed.".to_string()
+    } else {
+        "Verify or manually confirm the train route.".to_string()
+    };
+    if !route_ok {
+        blocking_reasons.push(route_detail.clone());
+    }
+    checks.push(ReadinessCheck {
+        key: "routeConfirmed".to_string(),
+        label: "Route confirmation".to_string(),
+        passed: route_ok,
+        detail: route_detail,
+    });
+
+    JourneyReadinessReport {
+        journey_id: journey.id.clone(),
+        is_ready: blocking_reasons.is_empty(),
+        checks,
+        blocking_reasons,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,5 +720,26 @@ mod tests {
             validate_journey_against_route(&reversed, &route),
             Err(JourneyError::BoardingAfterDestination { .. })
         ));
+    }
+
+    #[test]
+    fn evaluates_journey_readiness_with_clear_blockers_and_no_pii() {
+        let ready = sample_journey();
+        let report = evaluate_journey_readiness(&ready);
+        assert!(report.is_ready);
+        assert!(report.blocking_reasons.is_empty());
+
+        let mut not_ready = sample_journey();
+        not_ready.passengers.clear();
+        not_ready.origin_date_confirmed = false;
+        not_ready.route_confirmed = false;
+        not_ready.travel_class = TravelClass::FirstAc;
+        let blocked = evaluate_journey_readiness(&not_ready);
+        assert!(!blocked.is_ready);
+        assert_eq!(blocked.blocking_reasons.len(), 4);
+
+        // Verify passenger PII never appears in readiness report strings
+        let joined = blocked.blocking_reasons.join(" ");
+        assert!(!joined.contains("Aarav Sharma"));
     }
 }

@@ -33,6 +33,7 @@ export type ScheduleStatus =
   | "disabled"
   | "scheduled"
   | "preparing"
+  | "browserReady"
   | "actionNeeded"
   | "completed"
   | "missed"
@@ -69,7 +70,29 @@ export type ActivityEntry = {
   jobId?: string | null;
   level: ActivityLevel;
   action: string;
+  stateTransition?: string | null;
+  success: boolean;
   message: string;
+};
+
+export type BrowserReadiness = {
+  ready: boolean;
+  handler?: string | null;
+  detail: string;
+};
+
+export type ReadinessCheck = {
+  key: string;
+  label: string;
+  passed: boolean;
+  detail: string;
+};
+
+export type JourneyReadinessReport = {
+  journeyId: string;
+  isReady: boolean;
+  checks: ReadinessCheck[];
+  blockingReasons: string[];
 };
 
 export type StationRecord = {
@@ -149,6 +172,8 @@ export type RouteValidationReport = {
 export type AutomationSnapshot = {
   journeys: Journey[];
   jobs: ScheduleJob[];
+  readinessReports: JourneyReadinessReport[];
+  browserReadiness: BrowserReadiness;
   activityLog: ActivityEntry[];
   paused: boolean;
   protectionMode: string;

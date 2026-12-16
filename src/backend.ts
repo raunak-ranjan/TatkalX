@@ -121,6 +121,23 @@ function browserFallbackSnapshot(): AutomationSnapshot {
   return {
     journeys,
     jobs,
+    readinessReports: journeys.map((j) => ({
+      journeyId: j.id,
+      isReady:
+        j.passengers.length >= 1 &&
+        j.passengers.length <= 4 &&
+        !UNSUPPORTED_TATKAL_CLASSES.has(j.travelClass) &&
+        Boolean(j.originDepartureDate?.trim()) &&
+        j.originDateConfirmed &&
+        j.routeConfirmed,
+      checks: [],
+      blockingReasons: [],
+    })),
+    browserReadiness: {
+      ready: true,
+      handler: "Browser window.open",
+      detail: "Web preview mode.",
+    },
     activityLog: [],
     paused: false,
     protectionMode: "Prototype-only localStorage (web preview — launch Tauri desktop for SQLite + DPAPI)",

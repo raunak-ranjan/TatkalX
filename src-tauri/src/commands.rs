@@ -1,12 +1,15 @@
+use std::sync::{Arc, Mutex};
+
 use serde::Serialize;
-use tauri::{AppHandle, Manager, State};
+use tauri::menu::MenuItem;
+use tauri::{AppHandle, Manager, State, Wry};
 use tauri_plugin_autostart::ManagerExt;
 
 use crate::activity_log::ActivityEntry;
-use crate::browser::UrlOpener;
+use crate::browser::{BrowserReadiness, UrlOpener};
 use crate::journey::{
-    validate_journey, validate_journey_against_route, Journey, RouteValidationReport,
-    RouteValidationStatus,
+    evaluate_journey_readiness, validate_journey, validate_journey_against_route, Journey,
+    JourneyReadinessReport, RouteValidationReport, RouteValidationStatus,
 };
 use crate::schedule::ScheduleJob;
 use crate::scheduler::SchedulerService;
@@ -20,8 +23,9 @@ use crate::train_provider::{
 pub struct AppState {
     pub storage: Storage,
     pub scheduler: SchedulerService,
-    pub opener: std::sync::Arc<dyn UrlOpener>,
-    pub train_provider: std::sync::Arc<dyn TrainDataProvider>,
+    pub opener: Arc<dyn UrlOpener>,
+    pub train_provider: Arc<dyn TrainDataProvider>,
+    pub tray_pause_item: Arc<Mutex<Option<MenuItem<Wry>>>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -29,6 +33,8 @@ pub struct AppState {
 pub struct AutomationSnapshot {
     pub journeys: Vec<Journey>,
     pub jobs: Vec<ScheduleJob>,
+    pub readiness_reports: Vec<JourneyReadinessReport>,
+    pub browser_readiness: BrowserReadiness,
     pub activity_log: Vec<ActivityEntry>,
     pub paused: bool,
     pub protection_mode: String,
@@ -37,6 +43,7 @@ pub struct AutomationSnapshot {
 
 fn build_snapshot(app: &AppHandle, state: &AppState) -> Result<AutomationSnapshot, String> {
     let journeys = state.storage.list_journeys().map_err(|e| e.to_string())?;
+    let readiness_reports = journeys.iter().map(evaluate_journey_readiness).collect();
     let jobs = state
         .storage
         .list_schedule_jobs()
@@ -47,10 +54,13 @@ fn build_snapshot(app: &AppHandle, state: &AppState) -> Result<AutomationSnapsho
         .map_err(|e| e.to_string())?;
     let paused = state.scheduler.is_paused().map_err(|e| e.to_string())?;
     let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
+    let browser_readiness = state.opener.check_readiness();
 
     Ok(AutomationSnapshot {
         journeys,
         jobs,
+        readiness_reports,
+        browser_readiness,
         activity_log,
         paused,
         protection_mode: protection_mode_label().to_string(),
@@ -191,6 +201,15 @@ pub fn set_scheduler_paused(
         .scheduler
         .set_paused(paused)
         .map_err(|e| e.to_string())?;
+    if let Ok(guard) = state.tray_pause_item.lock() {
+        if let Some(ref item) = *guard {
+            let _ = item.set_text(if paused {
+                "Resume Automation"
+            } else {
+                "Pause Automation"
+            });
+        }
+    }
     build_snapshot(&app, &state)
 }
 
@@ -226,10 +245,7 @@ pub fn run_late_preparation(
 
 #[tauri::command]
 pub fn open_official_irctc_now(state: State<'_, AppState>) -> Result<(), String> {
-    state
-        .opener
-        .open_official_irctc()
-        .map_err(|e| e.to_string())
+    state.scheduler.open_official_irctc_manual()
 }
 
 #[tauri::command]

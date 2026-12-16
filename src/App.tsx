@@ -113,6 +113,8 @@ function statusLabel(status: ScheduleStatus): string {
       return "Scheduled";
     case "preparing":
       return "Preparing";
+    case "browserReady":
+      return "Browser ready";
     case "actionNeeded":
       return "Action needed";
     case "completed":
@@ -130,6 +132,12 @@ export default function App() {
   const [snapshot, setSnapshot] = useState<AutomationSnapshot>({
     journeys: [],
     jobs: [],
+    readinessReports: [],
+    browserReadiness: {
+      ready: true,
+      handler: null,
+      detail: "Checking default browser…",
+    },
     activityLog: [],
     paused: false,
     protectionMode: "Loading local store…",
@@ -197,9 +205,36 @@ export default function App() {
     : "—";
 
   const scheduledCount = jobs.filter(
-    (j) => j.status === "scheduled" || j.status === "preparing" || j.status === "actionNeeded"
+    (j) =>
+      j.status === "scheduled" ||
+      j.status === "preparing" ||
+      j.status === "browserReady" ||
+      j.status === "actionNeeded"
   ).length;
   const jobByJourney = new Map<string, ScheduleJob>(jobs.map((job) => [job.journeyId, job]));
+  const readinessByJourney = new Map(
+    snapshot.readinessReports.map((r) => [r.journeyId, r])
+  );
+  const nextScheduledJob =
+    jobs.find(
+      (j) =>
+        j.status === "scheduled" ||
+        j.status === "preparing" ||
+        j.status === "browserReady" ||
+        j.status === "actionNeeded"
+    ) ?? null;
+  const activeReadiness = active ? readinessByJourney.get(active.id) : undefined;
+  const lastPrepActivity =
+    snapshot.activityLog.find((a) =>
+      [
+        "browser_launch_succeeded",
+        "preparation_completed",
+        "open_url_failed",
+        "job_missed",
+        "job_cancelled",
+        "schedule_armed",
+      ].includes(a.action)
+    ) ?? null;
 
   function openNew() {
     setEditing(null);
@@ -489,6 +524,17 @@ export default function App() {
     }
   }
 
+  async function handleOpenIrctc() {
+    try {
+      await openOfficialIrctcNowNative();
+      setNotice("Opened official IRCTC train-search page.");
+      await refresh();
+    } catch (err) {
+      setNotice(String(err));
+      await refresh();
+    }
+  }
+
   function copy(text: string) {
     navigator.clipboard
       ?.writeText(text)
@@ -627,7 +673,7 @@ export default function App() {
                 </button>
                 <button
                   className="secondary-btn"
-                  onClick={() => void openOfficialIrctcNowNative()}
+                  onClick={() => void handleOpenIrctc()}
                 >
                   Open IRCTC ↗
                 </button>
@@ -690,6 +736,61 @@ export default function App() {
                   icon="✓"
                   note="Readiness items checked"
                 />
+              </section>
+
+              <section className="dashboard-ops">
+                <div className="ops-card">
+                  <small>AUTOMATION & BROWSER</small>
+                  <strong>
+                    {snapshot.paused
+                      ? "Paused"
+                      : scheduledCount > 0
+                        ? `${scheduledCount} Active`
+                        : "Idle"}
+                    {" · "}
+                    {snapshot.browserReadiness.ready ? "Browser Ready" : "Browser Unavailable"}
+                  </strong>
+                  <p>{snapshot.browserReadiness.detail}</p>
+                  <div className="ops-actions">
+                    <button className="secondary-btn" onClick={() => void togglePauseAll()}>
+                      {snapshot.paused ? "▶ Resume" : "⏸ Pause"}
+                    </button>
+                    <button className="secondary-btn" onClick={() => void handleOpenIrctc()}>
+                      Open IRCTC ↗
+                    </button>
+                    {nextScheduledJob && (
+                      <button
+                        className="danger-btn"
+                        onClick={() => void cancelJob(nextScheduledJob.id)}
+                      >
+                        Cancel Next
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="ops-card">
+                  <small>JOURNEY READINESS & LAST PREP</small>
+                  <strong>
+                    {activeReadiness
+                      ? activeReadiness.isReady
+                        ? "Ready for Automatic Mode"
+                        : `${activeReadiness.blockingReasons.length} blocker(s)`
+                      : "No journey selected"}
+                  </strong>
+                  <p>
+                    {activeReadiness && !activeReadiness.isReady
+                      ? activeReadiness.blockingReasons[0]
+                      : lastPrepActivity
+                        ? `Last: ${lastPrepActivity.action} (${fmtIstIso(lastPrepActivity.timestampIst)})`
+                        : "No preparation events recorded yet."}
+                  </p>
+                  <div className="ops-actions">
+                    <button className="text-btn" onClick={() => setTab("automation")}>
+                      View scheduler & log ↗
+                    </button>
+                  </div>
+                </div>
               </section>
 
               <div className="section-row">
@@ -892,6 +993,7 @@ export default function App() {
                           {job &&
                             (status === "scheduled" ||
                               status === "preparing" ||
+                              status === "browserReady" ||
                               status === "actionNeeded") && (
                               <button
                                 className="danger-btn"
@@ -941,7 +1043,10 @@ export default function App() {
                       <span className={`level-dot ${entry.level}`} />
                       <div className="activity-body">
                         <div className="activity-top">
-                          <b>{entry.action}</b>
+                          <b>
+                            {entry.action}
+                            {entry.stateTransition ? ` · ${entry.stateTransition}` : ""}
+                          </b>
                           <small>{fmtIstIso(entry.timestampIst)}</small>
                         </div>
                         <p>{entry.message}</p>
