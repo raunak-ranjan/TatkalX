@@ -5,7 +5,7 @@ TatkalX is a Windows-first Tauri 2 desktop companion that automates permitted pr
 ## Features
 - **Guided Dashboard & Readiness**: Shows the next scheduled Tatkal journey, live IST countdown, Automatic Mode status, browser readiness, journey readiness blockers, last preparation result, and a context-aware recommended action.
 - **Validated Journey & Passenger Presets**: 5-digit train number, route, journey date, originating-station departure date/time, optional boarding station/date, Tatkal class rules (`2A`, `3A`, `3E`, `CC` at `10:00 AM IST`; `SL`, `FC`, `2S` at `11:00 AM IST`; `1A` and `EC` excluded per official IRCTC Tatkal FAQ), and up to **4 passengers** per Tatkal PNR with berth preferences.
-- **Station & Train Reference Lookup**: Offline curated Indian Railways station directory (60 major stations, clearly marked `Reference Match` vs `Manual / Unverified`) and illustrative offline train fixtures (`12301`, `12951`, `12002`) with manual-entry fallback. **No live railway schedule provider is integrated yet.**
+- **Station & Train Reference Lookup**: Offline curated Indian Railways station directory (60 major stations with search aliases such as Allahabad/Mughalsarai/Calcutta/Madras/Bombay, clearly marked `Reference Match` vs `Manual / Unverified`) and capability-separated train search/route lookup (`12301`, `12302`, `12951`, `12002` offline reference fixtures) with SQLite route caching and manual-entry fallback. **No live railway schedule, running-status, or Tatkal seat-availability provider is connected.**
 - **Native Rust Scheduler (`Asia/Kolkata`)**: Persists schedules atomically in SQLite, uses bounded monotonic waits with wall-clock revalidation, prevents duplicate triggers via idempotency keys, and recovers interrupted/missed schedules on restart without auto-launching late.
 - **Safe Browser & Notification Actions**: Checks Windows default HTTPS browser readiness, suppresses duplicate launches within a 5-second cooldown, sends desktop notifications, brings TatkalX forward, and opens only `https://www.irctc.co.in/nget/train-search`.
 - **OS-Backed Local Persistence**: Stores journeys, schedules, settings, and filtered activity logs in `%APPDATA%\com.tatkalx.desktop\tatkalx.sqlite3` and encrypts passenger payloads with Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`).
@@ -16,6 +16,15 @@ TatkalX is a Windows-first Tauri 2 desktop companion that automates permitted pr
 2. **Confirm origin date & route**: Confirm the train's **originating-station departure date** and manually confirm the **route** against official IRCTC.
 3. **Enable Automatic Mode**: Check **Enable Automatic Mode** and save. At trigger time, TatkalX notifies you, foregrounds the app, and opens `https://www.irctc.co.in/nget/train-search`.
 4. **Complete booking manually**: Perform IRCTC login, CAPTCHA/OTP, passenger selection, and payment approval yourself, then click **Mark Prep Done** to close the reminder.
+
+## Railway Data Provider & Freshness Architecture
+- **Provider Assessment**: Official CRIS/NTES/IRCTC APIs require enterprise B2B onboarding, CERT-In security audits, and static IP/VPN agreements (no free public developer API exists). `data.gov.in` provides only static datasets, and third-party railway APIs are unofficial/paid. TatkalX therefore uses a capability-separated `TrainDataProvider` abstraction backed by `ReferenceFixtureProvider` (`offlineReference`) and never scrapes IRCTC or fabricates live data.
+- **Capabilities**:
+  - Station search (code, name, city, state, aliases) & Train search/route lookup: **Available (Offline Reference + SQLite Cache)**
+  - Live running status & Tatkal seat availability: **Unavailable** (explicitly reported as `false` in `ProviderCapabilities`; users check official IRCTC directly).
+- **Freshness States**: Every train search and route lookup carries an explicit state: `live`, `cached`, `stale` (older than `ttl_minutes`, default `360`), `offlineReference`, `unverified`, or `unavailable`. Offline mode preserves all saved journeys and cached routes.
+- **Future Authorized Provider Credentials**: When an authorized endpoint is available, configure `TATKALX_RAILWAY_API_URL` and `TATKALX_RAILWAY_API_KEY` as backend environment variables. Credentials are never hardcoded, logged, or exposed to the React frontend, and passenger PII is never sent to data providers.
+- **Mock-Provider Testing**: Deterministic Rust unit tests verify search, route ordering, timeouts, malformed responses, TTL expiration, offline fallback, and v3-to-v4 SQLite migration using in-memory mock providers (`cargo test --manifest-path src-tauri/Cargo.toml`).
 
 ## Known Limitations
 - **Computer must stay on & awake**: Local scheduling runs only while TatkalX is running (including hidden in the system tray). Quitting TatkalX, Windows sleep/hibernation, shutdown, or network loss prevents scheduled triggers.

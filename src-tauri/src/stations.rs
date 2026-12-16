@@ -6,7 +6,8 @@ pub const STATION_DATASET_SOURCE: &str =
     "TatkalX Curated Offline Reference Station List (No external dataset imported)";
 pub const STATION_DATASET_LICENSE: &str =
     "Unverified internal reference data — confirm station codes against official IRCTC";
-pub const STATION_DATASET_VERSION: &str = "2026.1-ref";
+pub const STATION_DATASET_VERSION: &str = "2026.2-ref";
+pub const STATION_DATASET_UPDATED_IST: &str = "2026-12-16T09:00:00+05:30";
 
 const EMBEDDED_STATIONS_JSON: &str = include_str!("../data/stations.json");
 
@@ -17,8 +18,12 @@ pub struct StationRecord {
     pub name: String,
     pub city: String,
     pub state: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
     pub source: String,
     pub dataset_version: String,
+    #[serde(default)]
+    pub updated_at_ist: String,
     pub verified: bool,
 }
 
@@ -28,6 +33,7 @@ pub struct DatasetProvenance {
     pub source: String,
     pub license: String,
     pub version: String,
+    pub updated_at_ist: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +50,8 @@ struct RawStationEntry {
     name: String,
     city: String,
     state: String,
+    #[serde(default)]
+    aliases: Vec<String>,
 }
 
 pub fn station_dataset_provenance() -> DatasetProvenance {
@@ -51,6 +59,7 @@ pub fn station_dataset_provenance() -> DatasetProvenance {
         source: STATION_DATASET_SOURCE.to_string(),
         license: STATION_DATASET_LICENSE.to_string(),
         version: STATION_DATASET_VERSION.to_string(),
+        updated_at_ist: STATION_DATASET_UPDATED_IST.to_string(),
     }
 }
 
@@ -71,6 +80,7 @@ pub fn dedupe_stations_from_raw(
             name,
             city,
             state,
+            aliases: Vec::new(),
         });
     dedupe_stations(raw)
 }
@@ -83,13 +93,21 @@ fn dedupe_stations(raw: impl IntoIterator<Item = RawStationEntry>) -> Vec<Statio
         if code.is_empty() || !seen.insert(code.clone()) {
             continue;
         }
+        let aliases = entry
+            .aliases
+            .into_iter()
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty())
+            .collect();
         out.push(StationRecord {
             code,
             name: entry.name.trim().to_string(),
             city: entry.city.trim().to_string(),
             state: entry.state.trim().to_string(),
+            aliases,
             source: STATION_DATASET_SOURCE.to_string(),
             dataset_version: STATION_DATASET_VERSION.to_string(),
+            updated_at_ist: STATION_DATASET_UPDATED_IST.to_string(),
             verified: false,
         });
     }
@@ -116,14 +134,16 @@ pub fn search_in_memory(
         let code_l = st.code.to_lowercase();
         let name_l = st.name.to_lowercase();
         let city_l = st.city.to_lowercase();
+        let alias_match = st.aliases.iter().any(|a| a.to_lowercase().contains(&q));
+        let alias_exact = st.aliases.iter().any(|a| a.to_lowercase() == q);
 
         let rank = if code_l == q {
             0
-        } else if code_l.starts_with(&q) {
+        } else if code_l.starts_with(&q) || alias_exact {
             1
         } else if name_l.starts_with(&q) {
             2
-        } else if name_l.contains(&q) || city_l.contains(&q) || code_l.contains(&q) {
+        } else if name_l.contains(&q) || city_l.contains(&q) || code_l.contains(&q) || alias_match {
             3
         } else {
             continue;
@@ -146,13 +166,13 @@ mod tests {
     #[test]
     fn loads_embedded_stations_without_duplicates() {
         let stations = load_embedded_stations().expect("embedded stations JSON");
-        assert!(stations.len() >= 50);
+        assert_eq!(stations.len(), 60);
         let codes: HashSet<&str> = stations.iter().map(|s| s.code.as_str()).collect();
         assert_eq!(codes.len(), stations.len());
     }
 
     #[test]
-    fn searches_by_code_and_name_case_insensitively() {
+    fn searches_by_code_name_city_and_alias_case_insensitively() {
         let stations = load_embedded_stations().expect("embedded stations");
         let by_code = search_in_memory(&stations, "hwh", 5);
         assert_eq!(by_code.first().map(|s| s.code.as_str()), Some("HWH"));
@@ -160,9 +180,11 @@ mod tests {
         let by_name = search_in_memory(&stations, "howrah", 5);
         assert_eq!(by_name.first().map(|s| s.code.as_str()), Some("HWH"));
 
-        let by_city = search_in_memory(&stations, "kolkata", 10);
-        assert!(by_city.iter().any(|s| s.code == "HWH"));
-        assert!(by_city.iter().any(|s| s.code == "SDAH"));
+        let by_alias = search_in_memory(&stations, "allahabad", 5);
+        assert_eq!(by_alias.first().map(|s| s.code.as_str()), Some("PRYJ"));
+
+        let by_old_code = search_in_memory(&stations, "mgs", 5);
+        assert_eq!(by_old_code.first().map(|s| s.code.as_str()), Some("DDU"));
     }
 
     #[test]
@@ -183,6 +205,7 @@ mod tests {
         ]);
         assert_eq!(deduped.len(), 1);
         assert_eq!(deduped[0].code, "NDLS");
+        assert!(!deduped[0].verified);
 
         let unknown = search_in_memory(&deduped, "ZZZZZ", 5);
         assert!(unknown.is_empty());

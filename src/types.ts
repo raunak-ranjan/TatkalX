@@ -100,8 +100,10 @@ export type StationRecord = {
   name: string;
   city: string;
   state: string;
+  aliases?: string[];
   source: string;
   datasetVersion: string;
+  updatedAtIst?: string;
   verified: boolean;
 };
 
@@ -109,6 +111,7 @@ export type DatasetProvenance = {
   source: string;
   license: string;
   version: string;
+  updatedAtIst?: string;
 };
 
 export type StationSearchResponse = {
@@ -117,7 +120,56 @@ export type StationSearchResponse = {
   provenance: DatasetProvenance;
 };
 
-export type FreshnessStatus = "fresh" | "stale" | "offlineReference" | "unverified";
+export type FreshnessStatus =
+  | "live"
+  | "cached"
+  | "stale"
+  | "offlineReference"
+  | "unverified"
+  | "unavailable";
+
+export type ProviderCapabilities = {
+  supportsStationSearch: boolean;
+  supportsTrainSearch: boolean;
+  supportsTrainRoutes: boolean;
+  supportsRunningStatus: boolean;
+  supportsSeatAvailability: boolean;
+};
+
+export type ProviderMetadata = {
+  providerId: string;
+  providerName: string;
+  documentationUrl?: string | null;
+  isLive: boolean;
+  freshnessWindowMinutes: number;
+  capabilities: ProviderCapabilities;
+  statusNote: string;
+};
+
+export type TrainSearchQuery = {
+  trainNumber: string;
+  trainName: string;
+  fromStation: string;
+  toStation: string;
+};
+
+export type TrainSearchResult = {
+  trainNumber: string;
+  trainName: string;
+  originStation: string;
+  destinationStation: string;
+  source: string;
+  freshness: FreshnessStatus;
+  isLive: boolean;
+  retrievedAtIst: string;
+};
+
+export type TrainSearchResponse = {
+  results: TrainSearchResult[];
+  provider: ProviderMetadata;
+  manualFallbackRequired: boolean;
+  notice: string;
+};
 
 export type RouteStop = {
   sequence: number;
@@ -186,4 +238,5 @@ export type AutomationSnapshot = {
   protectionMode: string;
   autostartEnabled: boolean;
   settings: AppSettings;
+  providerMetadata: ProviderMetadata;
 };

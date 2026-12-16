@@ -6,10 +6,12 @@ use thiserror::Error;
 
 use crate::activity_log::{ActivityEntry, ActivityLevel};
 use crate::journey::{validate_journey, Journey, JourneyError, Passenger, TravelClass};
-use crate::schedule::{CalculationPrecision, ScheduleJob, ScheduleStatus};
+use crate::schedule::{ist_now, CalculationPrecision, ScheduleJob, ScheduleStatus};
 use crate::secure_store::{protect_string, unprotect_string, SecureStoreError};
 use crate::stations::{load_embedded_stations, search_in_memory, StationRecord};
-use crate::train_provider::TrainScheduleInfo;
+use crate::train_provider::{
+    evaluate_cache_freshness, FreshnessStatus, TrainScheduleInfo, DEFAULT_CACHE_TTL_MINUTES,
+};
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -134,17 +136,21 @@ impl Storage {
                 name TEXT NOT NULL,
                 city TEXT NOT NULL,
                 state TEXT NOT NULL,
+                aliases_json TEXT NOT NULL DEFAULT '[]',
                 source TEXT NOT NULL,
                 dataset_version TEXT NOT NULL,
+                updated_at_ist TEXT NOT NULL DEFAULT '',
                 verified INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS train_routes_cache (
                 train_number TEXT PRIMARY KEY,
                 payload_json TEXT NOT NULL,
+                provider_id TEXT NOT NULL DEFAULT '',
                 source TEXT NOT NULL,
                 retrieved_at_ist TEXT NOT NULL,
-                freshness TEXT NOT NULL
+                freshness TEXT NOT NULL,
+                ttl_minutes INTEGER NOT NULL DEFAULT 1440
             );
             ",
         )?;
@@ -195,32 +201,69 @@ impl Storage {
             )?;
         }
 
+        for (table, col, ddl) in [
+            (
+                "stations",
+                "aliases_json",
+                "ALTER TABLE stations ADD COLUMN aliases_json TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "stations",
+                "updated_at_ist",
+                "ALTER TABLE stations ADD COLUMN updated_at_ist TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "train_routes_cache",
+                "provider_id",
+                "ALTER TABLE train_routes_cache ADD COLUMN provider_id TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "train_routes_cache",
+                "ttl_minutes",
+                "ALTER TABLE train_routes_cache ADD COLUMN ttl_minutes INTEGER NOT NULL DEFAULT 1440",
+            ),
+        ] {
+            let exists: bool = tx
+                .prepare(&format!(
+                    "SELECT 1 FROM pragma_table_info('{table}') WHERE name = '{col}'"
+                ))?
+                .exists([])?;
+            if !exists {
+                tx.execute(ddl, [])?;
+            }
+        }
+
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO stations (code, name, city, state, source, dataset_version, verified)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                "INSERT INTO stations (code, name, city, state, aliases_json, source, dataset_version, updated_at_ist, verified)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(code) DO UPDATE SET
                     name = excluded.name,
                     city = excluded.city,
                     state = excluded.state,
+                    aliases_json = excluded.aliases_json,
                     source = excluded.source,
                     dataset_version = excluded.dataset_version,
+                    updated_at_ist = excluded.updated_at_ist,
                     verified = excluded.verified",
             )?;
             for st in &stations {
+                let aliases_json = serde_json::to_string(&st.aliases)?;
                 stmt.execute(params![
                     st.code,
                     st.name,
                     st.city,
                     st.state,
+                    aliases_json,
                     st.source,
                     st.dataset_version,
+                    st.updated_at_ist,
                     i32::from(st.verified)
                 ])?;
             }
         }
 
-        tx.execute("PRAGMA user_version = 3", [])?;
+        tx.execute("PRAGMA user_version = 4", [])?;
         tx.commit()?;
         Ok(())
     }
@@ -648,19 +691,23 @@ impl Storage {
     ) -> Result<Vec<StationRecord>, StorageError> {
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
         let mut stmt = conn.prepare(
-            "SELECT code, name, city, state, source, dataset_version, verified
+            "SELECT code, name, city, state, aliases_json, source, dataset_version, updated_at_ist, verified
              FROM stations
              ORDER BY code ASC",
         )?;
         let rows = stmt.query_map([], |row| {
+            let aliases_str: String = row.get(4)?;
+            let aliases: Vec<String> = serde_json::from_str(&aliases_str).unwrap_or_default();
             Ok(StationRecord {
                 code: row.get(0)?,
                 name: row.get(1)?,
                 city: row.get(2)?,
                 state: row.get(3)?,
-                source: row.get(4)?,
-                dataset_version: row.get(5)?,
-                verified: row.get::<_, i32>(6)? != 0,
+                aliases,
+                source: row.get(5)?,
+                dataset_version: row.get(6)?,
+                updated_at_ist: row.get(7)?,
+                verified: row.get::<_, i32>(8)? != 0,
             })
         })?;
         let mut all = Vec::new();
@@ -675,19 +722,23 @@ impl Storage {
         let freshness_str = serde_json::to_string(&info.freshness)?;
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
         conn.execute(
-            "INSERT INTO train_routes_cache (train_number, payload_json, source, retrieved_at_ist, freshness)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO train_routes_cache (train_number, payload_json, provider_id, source, retrieved_at_ist, freshness, ttl_minutes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(train_number) DO UPDATE SET
                 payload_json = excluded.payload_json,
+                provider_id = excluded.provider_id,
                 source = excluded.source,
                 retrieved_at_ist = excluded.retrieved_at_ist,
-                freshness = excluded.freshness",
+                freshness = excluded.freshness,
+                ttl_minutes = excluded.ttl_minutes",
             params![
                 info.train_number,
                 payload_json,
                 info.source,
+                info.source,
                 info.retrieved_at_ist,
-                freshness_str
+                freshness_str,
+                DEFAULT_CACHE_TTL_MINUTES
             ],
         )?;
         Ok(())
@@ -698,15 +749,23 @@ impl Storage {
         train_number: &str,
     ) -> Result<Option<TrainScheduleInfo>, StorageError> {
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let payload: Option<String> = conn
+        let row_opt: Option<(String, i64)> = conn
             .query_row(
-                "SELECT payload_json FROM train_routes_cache WHERE train_number = ?1",
+                "SELECT payload_json, ttl_minutes FROM train_routes_cache WHERE train_number = ?1",
                 params![train_number.trim()],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        match payload {
-            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+        match row_opt {
+            Some((json, ttl)) => {
+                let mut info: TrainScheduleInfo = serde_json::from_str(&json)?;
+                if info.freshness != FreshnessStatus::OfflineReference {
+                    info.freshness =
+                        evaluate_cache_freshness(&info.retrieved_at_ist, ist_now(), ttl);
+                }
+                info.is_live = false;
+                Ok(Some(info))
+            }
             None => Ok(None),
         }
     }
@@ -1118,6 +1177,30 @@ mod tests {
             false
         }
 
+        fn capabilities(&self) -> crate::train_provider::ProviderCapabilities {
+            crate::train_provider::ProviderCapabilities {
+                supports_station_search: false,
+                supports_train_search: true,
+                supports_train_routes: true,
+                supports_running_status: false,
+                supports_seat_availability: false,
+            }
+        }
+
+        fn search_trains(
+            &self,
+            _query: &crate::train_provider::TrainSearchQuery,
+        ) -> Result<
+            Vec<crate::train_provider::TrainSearchResult>,
+            crate::train_provider::TrainProviderError,
+        > {
+            Err(
+                crate::train_provider::TrainProviderError::ProviderUnavailable {
+                    reason: "Simulated provider failure".into(),
+                },
+            )
+        }
+
         fn lookup_train(
             &self,
             _train_number: &str,
@@ -1189,7 +1272,7 @@ mod tests {
             let ver: i64 = conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .expect("user_version");
-            assert_eq!(ver, 3);
+            assert_eq!(ver, 4);
         }
 
         let _ = std::fs::remove_file(&db_path);
@@ -1221,6 +1304,189 @@ mod tests {
                 .unwrap());
             assert!(!reopened.get_bool_setting("close_to_tray", true).unwrap());
             assert!(reopened.get_bool_setting("start_minimized", false).unwrap());
+        }
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("sqlite3-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("sqlite3-shm"));
+    }
+
+    #[test]
+    fn v3_to_v4_migration_preserves_journeys_dpapi_and_logs() {
+        let db_path =
+            std::env::temp_dir().join(format!("tatkalx_v3_v4_{}.sqlite3", uuid::Uuid::new_v4()));
+
+        let passengers_json = serde_json::to_string(&vec![Passenger {
+            id: "p-1".into(),
+            name: "Asha Rao".into(),
+            age: 29,
+            gender: crate::journey::Gender::Female,
+            berth: "Lower".into(),
+        }])
+        .expect("serialize passengers");
+        let protected_passengers = protect_string(&passengers_json).expect("protect passengers");
+
+        {
+            let conn = Connection::open(&db_path).expect("open raw v3 db");
+            conn.execute_batch(
+                "
+                CREATE TABLE journeys (
+                    id TEXT PRIMARY KEY,
+                    label TEXT NOT NULL,
+                    train_number TEXT NOT NULL,
+                    train_name TEXT NOT NULL,
+                    from_station TEXT NOT NULL,
+                    to_station TEXT NOT NULL,
+                    journey_date TEXT NOT NULL,
+                    origin_departure_date TEXT,
+                    origin_departure_time TEXT,
+                    boarding_station TEXT,
+                    boarding_date TEXT,
+                    origin_date_confirmed INTEGER NOT NULL DEFAULT 0,
+                    route_confirmed INTEGER NOT NULL DEFAULT 0,
+                    travel_class TEXT NOT NULL,
+                    passengers_protected TEXT NOT NULL,
+                    automatic_mode INTEGER NOT NULL DEFAULT 0,
+                    lead_time_minutes INTEGER NOT NULL DEFAULT 10,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE schedule_jobs (
+                    id TEXT PRIMARY KEY,
+                    journey_id TEXT NOT NULL UNIQUE,
+                    idempotency_key TEXT NOT NULL UNIQUE,
+                    status TEXT NOT NULL,
+                    opening_time_ist TEXT NOT NULL,
+                    trigger_time_ist TEXT NOT NULL,
+                    opening_timestamp_ms INTEGER NOT NULL,
+                    trigger_timestamp_ms INTEGER NOT NULL,
+                    source_date TEXT NOT NULL DEFAULT '',
+                    precision TEXT NOT NULL DEFAULT 'estimated',
+                    calculation_note TEXT NOT NULL DEFAULT '',
+                    lead_time_minutes INTEGER NOT NULL,
+                    last_error TEXT,
+                    triggered_at TEXT,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE activity_log (
+                    id TEXT PRIMARY KEY,
+                    timestamp_ist TEXT NOT NULL,
+                    timestamp_ms INTEGER NOT NULL,
+                    journey_id TEXT,
+                    job_id TEXT,
+                    level TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    state_transition TEXT,
+                    success INTEGER NOT NULL DEFAULT 1,
+                    message TEXT NOT NULL
+                );
+                CREATE TABLE stations (
+                    code TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    city TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    dataset_version TEXT NOT NULL,
+                    verified INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE train_routes_cache (
+                    train_number TEXT PRIMARY KEY,
+                    payload_json TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    retrieved_at_ist TEXT NOT NULL,
+                    freshness TEXT NOT NULL
+                );
+                CREATE TABLE app_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                PRAGMA user_version = 3;
+                ",
+            )
+            .expect("create v3 schema");
+
+            conn.execute(
+                "INSERT INTO journeys (
+                    id, label, train_number, train_name, from_station, to_station,
+                    journey_date, origin_departure_date, origin_departure_time,
+                    boarding_station, boarding_date, origin_date_confirmed, route_confirmed,
+                    travel_class, passengers_protected, automatic_mode, lead_time_minutes, created_at
+                ) VALUES (?1, 'V3 Trip', '12301', 'Howrah Rajdhani', 'HWH', 'NDLS',
+                          '2026-12-20', '2026-12-20', '16:50', '', '', 1, 1, '\"3A\"', ?2, 0, 10, 1700000000000)",
+                params!["j-v3", protected_passengers],
+            )
+            .expect("insert v3 journey");
+
+            conn.execute(
+                "INSERT INTO activity_log (id, timestamp_ist, timestamp_ms, journey_id, job_id, level, action, state_transition, success, message)
+                 VALUES ('a-v3', '2026-12-16T08:00:00+05:30', 1700000000000, 'j-v3', NULL, 'info', 'journey_saved', NULL, 1, 'Saved in v3')",
+                [],
+            )
+            .expect("insert v3 log");
+        }
+
+        {
+            let store = Storage::open(&db_path).expect("upgrade v3 -> v4");
+            let journeys = store.list_journeys().expect("list journeys");
+            assert_eq!(journeys.len(), 1);
+            assert_eq!(journeys[0].id, "j-v3");
+            assert_eq!(journeys[0].passengers.len(), 1);
+            assert_eq!(journeys[0].passengers[0].name, "Asha Rao");
+
+            let logs = store.list_activity(10).expect("list activity");
+            assert_eq!(logs.len(), 1);
+            assert_eq!(logs[0].id, "a-v3");
+
+            let alias_hits = store.search_stations("Allahabad", 5).expect("search alias");
+            assert!(!alias_hits.is_empty());
+            assert_eq!(alias_hits[0].code, "PRYJ");
+            assert!(!alias_hits[0].verified);
+
+            let conn = store.conn.lock().expect("lock");
+            let ver: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .expect("user_version");
+            assert_eq!(ver, 4);
+        }
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("sqlite3-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("sqlite3-shm"));
+    }
+
+    #[test]
+    fn stale_cache_returns_stale_when_ttl_expired() {
+        let db_path = std::env::temp_dir().join(format!(
+            "tatkalx_stale_cache_{}.sqlite3",
+            uuid::Uuid::new_v4()
+        ));
+
+        {
+            let store = Storage::open(&db_path).expect("open db");
+            let info = crate::train_provider::TrainScheduleInfo {
+                train_number: "12951".into(),
+                train_name: "Mumbai Rajdhani".into(),
+                origin_station: "MMCT".into(),
+                destination_station: "NDLS".into(),
+                route: vec![],
+                operating_days: None,
+                origin_departure_time: Some("17:00".into()),
+                source: "MockLiveProvider".into(),
+                retrieved_at_ist: "2024-01-01T10:00:00+05:30".into(),
+                freshness: crate::train_provider::FreshnessStatus::Live,
+                is_live: true,
+            };
+            store.cache_train_route(&info).expect("cache train route");
+
+            let cached = store
+                .get_cached_train_route("12951")
+                .expect("get cached")
+                .expect("some");
+            assert_eq!(
+                cached.freshness,
+                crate::train_provider::FreshnessStatus::Stale
+            );
+            assert!(!cached.is_live);
         }
 
         let _ = std::fs::remove_file(&db_path);

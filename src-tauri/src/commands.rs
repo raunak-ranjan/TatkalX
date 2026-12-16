@@ -19,7 +19,8 @@ use crate::secure_store::protection_mode_label;
 use crate::stations::{station_dataset_provenance, StationSearchResponse};
 use crate::storage::Storage;
 use crate::train_provider::{
-    lookup_with_fallback, FreshnessStatus, TrainDataProvider, TrainLookupResponse,
+    lookup_with_fallback, search_with_fallback, FreshnessStatus, ProviderMetadata,
+    TrainDataProvider, TrainLookupResponse, TrainSearchQuery, TrainSearchResponse,
 };
 
 pub struct AppState {
@@ -46,6 +47,7 @@ pub struct AutomationSnapshot {
     pub jobs: Vec<ScheduleJob>,
     pub readiness_reports: Vec<JourneyReadinessReport>,
     pub browser_readiness: BrowserReadiness,
+    pub provider_metadata: ProviderMetadata,
     pub activity_log: Vec<ActivityEntry>,
     pub paused: bool,
     pub protection_mode: String,
@@ -67,6 +69,7 @@ fn build_snapshot(app: &AppHandle, state: &AppState) -> Result<AutomationSnapsho
     let paused = state.scheduler.is_paused().map_err(|e| e.to_string())?;
     let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
     let browser_readiness = state.opener.check_readiness();
+    let provider_metadata = state.train_provider.metadata();
     let notifications_enabled = state
         .storage
         .get_bool_setting(SETTING_NOTIFICATIONS_ENABLED, true)
@@ -85,6 +88,7 @@ fn build_snapshot(app: &AppHandle, state: &AppState) -> Result<AutomationSnapsho
         jobs,
         readiness_reports,
         browser_readiness,
+        provider_metadata,
         activity_log,
         paused,
         protection_mode: protection_mode_label().to_string(),
@@ -138,6 +142,14 @@ pub fn search_stations(
 }
 
 #[tauri::command]
+pub fn search_trains(
+    state: State<'_, AppState>,
+    query: TrainSearchQuery,
+) -> Result<TrainSearchResponse, String> {
+    Ok(search_with_fallback(state.train_provider.as_ref(), &query))
+}
+
+#[tauri::command]
 pub fn lookup_train(
     state: State<'_, AppState>,
     train_number: String,
@@ -147,13 +159,17 @@ pub fn lookup_train(
         let _ = state.storage.cache_train_route(schedule);
     } else if res.manual_fallback_required {
         if let Ok(Some(mut cached)) = state.storage.get_cached_train_route(&train_number) {
-            cached.freshness = FreshnessStatus::Stale;
             cached.is_live = false;
+            let freshness = cached.freshness;
             res.schedule = Some(cached);
             res.manual_fallback_required = false;
-            res.notice =
-                "Provider unavailable; loaded cached route (Stale). Verify against official IRCTC."
-                    .to_string();
+            res.notice = if freshness == FreshnessStatus::Stale {
+                "Provider unavailable; loaded stale cached route. Verify against official IRCTC."
+                    .to_string()
+            } else {
+                "Provider unavailable; loaded cached route. Verify against official IRCTC."
+                    .to_string()
+            };
         }
     }
     Ok(res)

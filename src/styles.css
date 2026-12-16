@@ -100,4 +100,16 @@
 .log-filters{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:10px}
 .log-filters select{border:1px solid #2a3950;background:#101827;color:#dbe4f2;border-radius:8px;padding:8px 10px;font-size:11px;outline:none}
 .passenger-edit{grid-template-columns:27px 1fr 60px 105px 120px 30px}
+.provider-status-card{margin:0 0 18px;padding:14px 16px;border-radius:12px;border:1px solid #243349;background:#0e1624;display:grid;gap:10px}
+.capability-row{display:flex;flex-wrap:wrap;gap:6px}
+.cap-chip{font:10px 'DM Mono';padding:4px 8px;border-radius:6px;background:#132033;border:1px solid #2b3f5c;color:#c3d4ea}
+.cap-unavailable{background:#181c24;border-color:#2c3240;color:#8e9cb2}
+.train-search-panel{margin:12px 0 6px;padding:12px 14px;border-radius:10px;border:1px solid #26354c;background:#0c1421;display:grid;gap:8px}
+.train-search-results{display:grid;gap:6px}
+.train-result-list{display:grid;gap:6px}
+.train-result-btn{display:flex;justify-content:space-between;align-items:center;gap:10px;width:100%;text-align:left;padding:8px 10px;border-radius:8px;border:1px solid #273850;background:#111c2d;color:#e4ecf7;cursor:pointer}
+.train-result-btn:hover{border-color:#4d76a8;background:#16243a}
+.train-result-btn div{display:grid;gap:2px}
+.train-result-btn b{font-size:12px}
+.train-result-btn span{font:10px 'DM Mono';color:#8da0ba}
 @media(max-width:750px){.settings-grid,.log-filters{grid-template-columns:1fr}.passenger-edit{grid-template-columns:20px 1fr 55px 28px}}

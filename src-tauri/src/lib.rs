@@ -108,6 +108,7 @@ pub fn run() {
             commands::update_app_settings,
             commands::import_legacy_journeys,
             commands::search_stations,
+            commands::search_trains,
             commands::lookup_train,
             commands::validate_journey_route,
             commands::set_scheduler_paused,

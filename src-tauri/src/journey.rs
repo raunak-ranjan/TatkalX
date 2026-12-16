@@ -350,9 +350,11 @@ pub fn validate_journey_against_route(
         });
     }
 
-    let status = if schedule.is_live && schedule.freshness == FreshnessStatus::Fresh {
+    let status = if schedule.is_live && schedule.freshness == FreshnessStatus::Live {
         RouteValidationStatus::ProviderVerified
-    } else if schedule.freshness == FreshnessStatus::Stale {
+    } else if schedule.freshness == FreshnessStatus::Stale
+        || schedule.freshness == FreshnessStatus::Cached
+    {
         RouteValidationStatus::StaleCached
     } else if schedule.freshness == FreshnessStatus::OfflineReference {
         RouteValidationStatus::OfflineReference

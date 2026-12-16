@@ -16,6 +16,7 @@ import {
   runLatePreparationNative,
   saveJourneyNative,
   searchStationsNative,
+  searchTrainsNative,
   setAutostartEnabledNative,
   setSchedulerPausedNative,
   subscribeAutomationEvents,
@@ -24,6 +25,7 @@ import {
 } from "./backend";
 import type {
   AutomationSnapshot,
+  FreshnessStatus,
   Journey,
   JourneyReadinessReport,
   Passenger,
@@ -32,8 +34,28 @@ import type {
   ScheduleStatus,
   StationRecord,
   TrainLookupResponse,
+  TrainSearchResponse,
+  TrainSearchResult,
   TravelClass,
 } from "./types";
+
+function freshnessLabel(freshness: FreshnessStatus, isLive: boolean): string {
+  switch (freshness) {
+    case "live":
+      return "Live";
+    case "cached":
+      return isLive ? "Cached (Live)" : "Cached";
+    case "stale":
+      return "Stale Cache";
+    case "offlineReference":
+      return "Offline Reference";
+    case "unavailable":
+      return "Unavailable";
+    case "unverified":
+    default:
+      return "Unverified";
+  }
+}
 
 const uid = () => crypto.randomUUID();
 const classes: TravelClass[] = ["1A", "FC", "EC", "2A", "3A", "3E", "CC", "SL", "2S"];
@@ -152,6 +174,21 @@ export default function App() {
       startMinimized: false,
       autostartEnabled: false,
     },
+    providerMetadata: {
+      providerId: "loading",
+      providerName: "Checking railway data provider…",
+      documentationUrl: null,
+      isLive: false,
+      freshnessWindowMinutes: 360,
+      capabilities: {
+        supportsStationSearch: true,
+        supportsTrainSearch: true,
+        supportsTrainRoutes: true,
+        supportsRunningStatus: false,
+        supportsSeatAvailability: false,
+      },
+      statusNote: "Loading provider metadata…",
+    },
   });
   const [selected, setSelected] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now());
@@ -163,6 +200,10 @@ export default function App() {
   const [check, setCheck] = useState([true, false, false, false]);
   const [trainLookup, setTrainLookup] = useState<TrainLookupResponse | null>(null);
   const [routeReport, setRouteReport] = useState<RouteValidationReport | null>(null);
+  const [trainSearchQuery, setTrainSearchQuery] = useState("");
+  const [trainSearchResponse, setTrainSearchResponse] = useState<TrainSearchResponse | null>(null);
+  const [trainSearchLoading, setTrainSearchLoading] = useState(false);
+  const [trainSearchError, setTrainSearchError] = useState("");
   const [logJourneyFilter, setLogJourneyFilter] = useState<string>("all");
   const [logLevelFilter, setLogLevelFilter] = useState<string>("all");
   const [logTypeFilter, setLogTypeFilter] = useState<string>("all");
@@ -293,6 +334,9 @@ export default function App() {
     setForm(emptyForm());
     setTrainLookup(null);
     setRouteReport(null);
+    setTrainSearchQuery("");
+    setTrainSearchResponse(null);
+    setTrainSearchError("");
     setModal(true);
   }
 
@@ -300,6 +344,9 @@ export default function App() {
     setEditing(j.id);
     setTrainLookup(null);
     setRouteReport(null);
+    setTrainSearchQuery("");
+    setTrainSearchResponse(null);
+    setTrainSearchError("");
     setForm({
       label: j.label,
       trainNumber: j.trainNumber,
@@ -319,6 +366,56 @@ export default function App() {
       leadTimeMinutes: j.leadTimeMinutes,
     });
     setModal(true);
+  }
+
+  async function handleSearchTrains() {
+    const raw = trainSearchQuery.trim();
+    if (!raw) {
+      setTrainSearchError("Enter a 5-digit train number, train name, or station code to search.");
+      return;
+    }
+    setTrainSearchLoading(true);
+    setTrainSearchError("");
+    try {
+      const isNumber = /^\d{1,5}$/.test(raw);
+      const res = await searchTrainsNative({
+        trainNumber: isNumber ? raw : "",
+        trainName: isNumber ? "" : raw,
+        fromStation: "",
+        toStation: "",
+      });
+      setTrainSearchResponse(res);
+    } catch (err) {
+      setTrainSearchError(`Train search failed: ${String(err)}`);
+    } finally {
+      setTrainSearchLoading(false);
+    }
+  }
+
+  async function handleSelectSearchedTrain(item: TrainSearchResult) {
+    setForm((f) => ({
+      ...f,
+      trainNumber: item.trainNumber,
+      trainName: item.trainName,
+      from: item.originStation,
+      to: item.destinationStation,
+    }));
+    setRouteReport(null);
+    try {
+      const res = await lookupTrainNative(item.trainNumber);
+      setTrainLookup(res);
+      if (res.schedule?.originDepartureTime) {
+        setForm((f) => ({
+          ...f,
+          originDepartureTime: res.schedule?.originDepartureTime ?? f.originDepartureTime,
+        }));
+      }
+      setNotice(
+        `Selected ${item.trainNumber} ${item.trainName} (${freshnessLabel(item.freshness, item.isLive)}).`
+      );
+    } catch (err) {
+      setNotice(`Selected ${item.trainNumber}, but route lookup failed: ${String(err)}`);
+    }
   }
 
   async function handleLookupTrain() {
@@ -1103,6 +1200,34 @@ export default function App() {
                 the system tray while schedules are active; use <b>Quit</b> to exit completely.
               </div>
 
+              <section className="provider-status-card">
+                <div className="provider-head">
+                  <div>
+                    <b>Railway Data Provider: {snapshot.providerMetadata.providerName}</b>
+                    <p className="calc-note">{snapshot.providerMetadata.statusNote}</p>
+                  </div>
+                  <span
+                    className={`precision-badge ${snapshot.providerMetadata.isLive ? "confirmed" : "estimated"}`}
+                  >
+                    {snapshot.providerMetadata.isLive ? "Live Provider" : "Offline Reference"}
+                  </span>
+                </div>
+                <div className="capability-row">
+                  <span className="cap-chip">
+                    Station search: {snapshot.providerMetadata.capabilities.supportsStationSearch ? "Available" : "Unavailable"}
+                  </span>
+                  <span className="cap-chip">
+                    Train routes: {snapshot.providerMetadata.capabilities.supportsTrainRoutes ? "Reference / Cached" : "Unavailable"}
+                  </span>
+                  <span className="cap-chip cap-unavailable">
+                    Running status: {snapshot.providerMetadata.capabilities.supportsRunningStatus ? "Available" : "Unavailable (No CRIS API)"}
+                  </span>
+                  <span className="cap-chip cap-unavailable">
+                    Tatkal seat availability: {snapshot.providerMetadata.capabilities.supportsSeatAvailability ? "Available" : "Unavailable (User checks IRCTC)"}
+                  </span>
+                </div>
+              </section>
+
               <div className="section-row">
                 <div>
                   <h3>Scheduled journeys</h3>
@@ -1388,6 +1513,66 @@ export default function App() {
                 ×
               </button>
             </div>
+            <div className="train-search-panel">
+              <div className="input-with-btn">
+                <input
+                  value={trainSearchQuery}
+                  placeholder="Search reference trains by number or name (e.g. 12301, Rajdhani, Shatabdi)"
+                  onChange={(e) => setTrainSearchQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handleSearchTrains();
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="secondary-btn"
+                  disabled={trainSearchLoading}
+                  onClick={() => void handleSearchTrains()}
+                >
+                  {trainSearchLoading ? "Searching…" : "Search Trains"}
+                </button>
+              </div>
+              {trainSearchError && <p className="calc-note">{trainSearchError}</p>}
+              {trainSearchResponse && (
+                <div className="train-search-results">
+                  <small className="provider-meta">
+                    {trainSearchResponse.provider.providerName} · {trainSearchResponse.notice}
+                  </small>
+                  {trainSearchResponse.results.length === 0 ? (
+                    <p className="calc-note">
+                      No matching train found in local reference data. Enter the 5-digit train
+                      number and stations manually below.
+                    </p>
+                  ) : (
+                    <div className="train-result-list">
+                      {trainSearchResponse.results.map((item) => (
+                        <button
+                          key={item.trainNumber}
+                          type="button"
+                          className="train-result-btn"
+                          onClick={() => void handleSelectSearchedTrain(item)}
+                        >
+                          <div>
+                            <b>
+                              {item.trainNumber} · {item.trainName}
+                            </b>
+                            <span>
+                              {item.originStation} → {item.destinationStation} · {item.source}
+                            </span>
+                          </div>
+                          <span className={`precision-badge ${item.isLive ? "confirmed" : "estimated"}`}>
+                            {freshnessLabel(item.freshness, item.isLive)}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
             <div className="form-grid">
               <Field label="Journey nickname">
                 <input
@@ -1555,12 +1740,8 @@ export default function App() {
                   <b>{trainLookup.providerName}</b>
                   <span className={`precision-badge ${trainLookup.isLive ? "confirmed" : "estimated"}`}>
                     {trainLookup.schedule
-                      ? trainLookup.schedule.freshness === "stale"
-                        ? "Stale Cache"
-                        : trainLookup.isLive
-                          ? "Live"
-                          : "Offline Reference"
-                      : "Manual Fallback"}
+                      ? freshnessLabel(trainLookup.schedule.freshness, trainLookup.isLive)
+                      : "Unavailable"}
                   </span>
                 </div>
                 <p>{trainLookup.notice}</p>

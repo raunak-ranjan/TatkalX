@@ -4,10 +4,13 @@ import { loadJourneys as loadLegacyJourneys, saveJourneys as saveLegacyJourneys 
 import type {
   AutomationSnapshot,
   Journey,
+  ProviderMetadata,
   RouteValidationReport,
   ScheduleJob,
   StationSearchResponse,
   TrainLookupResponse,
+  TrainSearchQuery,
+  TrainSearchResponse,
 } from "./types";
 
 export const OFFICIAL_IRCTC_URL = "https://www.irctc.co.in/nget/train-search";
@@ -148,8 +151,25 @@ function browserFallbackSnapshot(): AutomationSnapshot {
       startMinimized: false,
       autostartEnabled: false,
     },
+    providerMetadata: DEFAULT_PREVIEW_PROVIDER_METADATA,
   };
 }
+
+const DEFAULT_PREVIEW_PROVIDER_METADATA: ProviderMetadata = {
+  providerId: "web-preview",
+  providerName: "Web Preview (Manual Entry)",
+  documentationUrl: null,
+  isLive: false,
+  freshnessWindowMinutes: 360,
+  capabilities: {
+    supportsStationSearch: false,
+    supportsTrainSearch: false,
+    supportsTrainRoutes: false,
+    supportsRunningStatus: false,
+    supportsSeatAvailability: false,
+  },
+  statusNote: "Web preview mode. Launch the Tauri desktop app for SQLite caching and offline reference lookups.",
+};
 
 export async function loadAutomationSnapshot(): Promise<AutomationSnapshot> {
   if (!isTauriRuntime()) {
@@ -273,10 +293,23 @@ export async function searchStationsNative(query: string): Promise<StationSearch
         source: "Web preview (offline reference station list available in Tauri desktop)",
         license: "Unverified internal reference data",
         version: "2026.1-ref",
+        updatedAtIst: "2026-04-01 00:00:00 IST",
       },
     };
   }
   return invoke<StationSearchResponse>("search_stations", { query });
+}
+
+export async function searchTrainsNative(query: TrainSearchQuery): Promise<TrainSearchResponse> {
+  if (!isTauriRuntime()) {
+    return {
+      results: [],
+      provider: DEFAULT_PREVIEW_PROVIDER_METADATA,
+      manualFallbackRequired: true,
+      notice: "Train search requires the Tauri desktop backend. Enter train details manually.",
+    };
+  }
+  return invoke<TrainSearchResponse>("search_trains", { query });
 }
 
 export async function lookupTrainNative(trainNumber: string): Promise<TrainLookupResponse> {

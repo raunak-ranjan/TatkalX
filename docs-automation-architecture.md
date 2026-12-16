@@ -32,3 +32,8 @@ Exceptional states: `Missed`, `Failed`, `Cancelled`. A job must have an idempote
 
 ## Compliance boundary
 No CAPTCHA/OTP bypass, bot-detection evasion, fingerprint spoofing, hidden API usage, automated booking submission, or payment approval. All IRCTC protected steps remain user-operated.
+
+## Railway Data Provider & Caching (Milestone 2F)
+- **Trait & Capabilities (`src-tauri/src/train_provider.rs`)**: `TrainDataProvider` separates `search_trains`, `lookup_train`, and `running_status` behind `ProviderCapabilities` (`supports_station_search`, `supports_train_search`, `supports_train_routes`, `supports_running_status`, `supports_seat_availability`).
+- **Freshness & Cache TTL**: `FreshnessStatus` distinguishes `live`, `cached`, `stale`, `offlineReference`, `unverified`, and `unavailable`. `train_routes_cache` (`PRAGMA user_version = 4`) stores `provider_id` and `ttl_minutes`, re-evaluating freshness against `Asia/Kolkata` wall time on read and never promoting cached or offline data to `live`.
+- **Fallback Safety**: Provider errors, timeouts, or missing `TATKALX_RAILWAY_API_URL`/`TATKALX_RAILWAY_API_KEY` configuration fall back to cached or offline reference results without modifying or corrupting saved journeys or encrypted passenger payloads.
