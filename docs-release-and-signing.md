@@ -34,10 +34,20 @@ Use **synthetic test data only** (never real passenger PII):
 - **DPAPI Portability**: Passenger rosters remain DPAPI-encrypted inside backups (`dpapi:...`). A backup **cannot decrypt passenger rosters on a different Windows user account** or different Windows machine; TatkalX surfaces a DPAPI warning if any rows are unreadable on the current account.
 - **Restoring Safely**: Selecting **Restore** validates the backup file, tests schema migration in a temporary staging file, creates an automatic `pre-restore-*.sqlite3` safety backup of current live data, restores the database, and reconciles schedules without auto-launching missed jobs.
 
-## 6. Beta Release Notes Template & Troubleshooting
+## 6. Beta Release Candidate (`v0.1.0-beta.1`) Notes & Troubleshooting
 - **Release Notes Template**:
-  - Version (`0.1.0-beta`), target platform (`Windows x64`), installer artifacts (`.exe` NSIS / `.msi` WiX, unsigned), verified CI checks, highlights, and known limitations (offline reference train data, user-controlled IRCTC login/CAPTCHA/OTP/payment, machine must remain awake).
+  - Release Candidate: `v0.1.0-beta.1` (package version `0.1.0`), target platform: Windows x64, installer artifacts: `TatkalX_0.1.0_x64-setup.exe` (NSIS) and `TatkalX_0.1.0_x64_en-US.msi` (WiX), unsigned.
+  - Verified checks: `npm run build`, `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`, `npm audit`.
+  - Known limitations: offline reference train data only, no live running status or seat availability, user-controlled IRCTC login/CAPTCHA/OTP/payment, machine must remain awake, DPAPI bound to current Windows user account.
 - **Troubleshooting**:
   - *SmartScreen warning*: Expected for unsigned beta installers until an Authenticode certificate is configured.
   - *Schedule marked Missed*: Machine was asleep, shut down, or TatkalX was closed past the Tatkal opening window; use manual **Open IRCTC** if still needed.
   - *DPAPI Warning on restore*: Backup was created under a different Windows user account; re-enter passenger details under the current account.
+
+## 7. Interactive Windows GUI Smoke-Test Checklist (For Controlled Beta)
+Run on a clean Windows 10/11 desktop using **synthetic passenger data only**:
+1. Launch TatkalX from Start Menu; verify dashboard loads with 0 console/runtime errors (`PASS / FAIL`).
+2. Create journey (`12301`, `HWH` → `NDLS`, `3A`), add synthetic passenger with berth preference, edit, duplicate, and delete (`PASS / FAIL`).
+3. Verify station autocomplete, offline train lookup, originating-date confirmation gate, and readiness checklist (`PASS / FAIL`).
+4. Arm Automatic Mode, pause/resume/cancel via dashboard & tray menu, verify close-to-tray, start minimized, and autostart toggle (`PASS / FAIL`).
+5. Create backup, restore backup, verify safety backup creation, and restart TatkalX to confirm persistence (`PASS / FAIL`).

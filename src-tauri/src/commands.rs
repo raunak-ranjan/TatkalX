@@ -424,3 +424,22 @@ pub fn restore_database_backup(
     let snapshot = build_snapshot(&app, &state)?;
     Ok((summary, snapshot))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_backup_file_name;
+
+    #[test]
+    fn rejects_backup_path_traversal_and_invalid_filenames() {
+        assert!(sanitize_backup_file_name("").is_err());
+        assert!(sanitize_backup_file_name("../secret.sqlite3").is_err());
+        assert!(sanitize_backup_file_name("..\\secret.sqlite3").is_err());
+        assert!(sanitize_backup_file_name("dir/backup.sqlite3").is_err());
+        assert!(sanitize_backup_file_name("C:\\temp\\backup.sqlite3").is_err());
+        assert!(sanitize_backup_file_name("backup.txt").is_err());
+        assert_eq!(
+            sanitize_backup_file_name("tatkalx-backup-20261216-100000.sqlite3").unwrap(),
+            "tatkalx-backup-20261216-100000.sqlite3"
+        );
+    }
+}

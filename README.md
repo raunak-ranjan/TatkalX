@@ -11,11 +11,17 @@ TatkalX is a Windows-first Tauri 2 desktop companion that automates permitted pr
 - **OS-Backed Local Persistence & Safe Backups**: Stores journeys, schedules, settings, and filtered activity logs in `%APPDATA%\com.tatkalx.desktop\tatkalx.sqlite3`, encrypts passenger payloads with Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`), and provides validated SQLite online backups/restores in `%APPDATA%\com.tatkalx.desktop\backups\` without exporting plaintext passenger PII.
 - **Windows Tray & Lifecycle Settings**: Persisted settings for desktop notifications, close-to-tray when schedules are active, start minimized to tray, and launch on Windows login.
 
-## How to Use
-1. **Create a journey**: Click **New journey**, enter a 5-digit train number (or click **Lookup** for offline reference trains), search **From** / **To** (and optional **Boarding**) stations, set dates, class, and up to 4 passengers.
+## Installation & Windows Requirements
+- **OS**: Windows 10 (1809+) or Windows 11 (x64) with Microsoft Edge WebView2 Runtime.
+- **Installers**: Download or build the unsigned NSIS (`TatkalX_0.1.0_x64-setup.exe`) or WiX MSI (`TatkalX_0.1.0_x64_en-US.msi`) installer. Unsigned beta installers may trigger a Windows SmartScreen prompt.
+- **Uninstall & Data Preservation**: Uninstalling via Windows *Settings → Apps* removes binaries and shortcuts while keeping `%APPDATA%\com.tatkalx.desktop\` intact unless manually deleted.
+
+## First-Time Setup & How to Use
+1. **Create a journey**: Click **New journey**, search offline reference trains or enter a 5-digit train number, search **From** / **To** (and optional **Boarding**) stations, set dates, class (`2A`, `3A`, `CC`, `3E` at `10:00 AM IST`; `SL`, `FC`, `2S` at `11:00 AM IST`; `1A`/`EC` excluded), and up to 4 passengers with berth preferences.
 2. **Confirm origin date & route**: Confirm the train's **originating-station departure date** and manually confirm the **route** against official IRCTC.
 3. **Enable Automatic Mode**: Check **Enable Automatic Mode** and save. At trigger time, TatkalX notifies you, foregrounds the app, and opens `https://www.irctc.co.in/nget/train-search`.
 4. **Complete booking manually**: Perform IRCTC login, CAPTCHA/OTP, passenger selection, and payment approval yourself, then click **Mark Prep Done** to close the reminder.
+5. **Backup & Recovery**: Use **Automation → Database Backup & Recovery → Create Backup** to save a validated SQLite online backup in `%APPDATA%\com.tatkalx.desktop\backups\`. Restoring creates a pre-restore safety backup first. **DPAPI limitation**: Passenger data remains encrypted for your current Windows user account and cannot be decrypted under a different Windows user account or machine.
 
 ## Railway Data Provider & Freshness Architecture
 - **Provider Assessment**: Official CRIS/NTES/IRCTC APIs require enterprise B2B onboarding, CERT-In security audits, and static IP/VPN agreements (no free public developer API exists). `data.gov.in` provides only static datasets, and third-party railway APIs are unofficial/paid. TatkalX therefore uses a capability-separated `TrainDataProvider` abstraction backed by `ReferenceFixtureProvider` (`offlineReference`) and never scrapes IRCTC or fabricates live data.
@@ -28,7 +34,9 @@ TatkalX is a Windows-first Tauri 2 desktop companion that automates permitted pr
 
 ## Known Limitations
 - **Computer must stay on & awake**: Local scheduling runs only while TatkalX is running (including hidden in the system tray). Quitting TatkalX, Windows sleep/hibernation, shutdown, or network loss prevents scheduled triggers.
-- **Offline reference data only**: No live IRCTC or railway timetable API is connected; always confirm train schedules and originating departure dates against official IRCTC.
+- **No live railway data, running status, or seat availability**: No authorized CRIS/NTES/IRCTC live provider is connected; offline fixtures are not authoritative, and TatkalX cannot verify live running status or Tatkal seat availability.
+- **Booking & payment remain user-controlled**: IRCTC login, CAPTCHA, OTP, final ticket submission, and UPI/payment approval are never automated.
+- **DPAPI account binding**: Encrypted passenger records and SQLite backups cannot be decrypted by a different Windows user account.
 - **Unsigned installers**: Until a trusted Windows Authenticode certificate is configured, locally or CI-built installers are unsigned and may trigger Windows SmartScreen warnings.
 
 ## Requirements & Build From Source

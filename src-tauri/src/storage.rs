@@ -1933,4 +1933,39 @@ mod tests {
         drop(store);
         let _ = std::fs::remove_dir_all(&base_dir);
     }
+
+    #[test]
+    fn validate_backup_reports_dpapi_warning_for_unreadable_payload() {
+        let base_dir =
+            std::env::temp_dir().join(format!("tatkalx_dpapi_warn_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base_dir).expect("mkdir");
+        let db_path = base_dir.join("live.sqlite3");
+        let backup_path = base_dir.join("other-user-backup.sqlite3");
+
+        let journey = make_journey();
+        let job = build_schedule_job(&journey, ist_now()).expect("build job");
+        let store = Storage::open(&db_path).expect("open live db");
+        store.upsert_journey(&journey).expect("save journey");
+        store.upsert_schedule_job(&job).expect("save job");
+        store.create_backup(&backup_path).expect("create backup");
+        drop(store);
+
+        // Simulate a DPAPI blob encrypted by a different Windows user account
+        let raw_conn = Connection::open(&backup_path).expect("open raw backup");
+        raw_conn
+            .execute(
+                "UPDATE journeys SET passengers_protected = 'dpapi:AAAA' WHERE id = ?1",
+                params![journey.id],
+            )
+            .expect("corrupt dpapi payload");
+        drop(raw_conn);
+
+        let meta = validate_backup_file(&backup_path).expect("validate backup");
+        assert!(meta.integrity_ok);
+        assert!(!meta.dpapi_compatible);
+        assert_eq!(meta.unreadable_journeys, 1);
+        assert!(meta.dpapi_warning.is_some());
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
 }
