@@ -156,6 +156,18 @@ function browserFallbackSnapshot(): AutomationSnapshot {
       passwordManagerNote: "Chrome detection requires the Tauri Windows desktop app.",
       detail: "Web preview mode.",
     },
+    bridgeState: {
+      connected: false,
+      hostRegistered: false,
+      registeredExtensionId: null,
+      pageState: "UnknownPage",
+      lastEventType: null,
+      lastEventIst: null,
+      lastSummary: null,
+      detectedPnr: null,
+      fieldResults: [],
+      pendingCommandCount: 0,
+    },
     pnrRecords: [],
     activityLog: [],
     paused: false,
@@ -445,4 +457,38 @@ export async function deleteBookingPnrNative(id: string): Promise<AutomationSnap
     throw new Error("Deleting PNR records requires the Tauri desktop app.");
   }
   return invoke<AutomationSnapshot>("delete_booking_pnr", { id });
+}
+
+export async function registerChromeBridgeNative(
+  extensionId: string
+): Promise<AutomationSnapshot> {
+  if (!isTauriRuntime()) {
+    throw new Error("Native Messaging registration requires the Tauri desktop app.");
+  }
+  return invoke<AutomationSnapshot>("register_chrome_bridge", { extensionId });
+}
+
+export async function unregisterChromeBridgeNative(): Promise<AutomationSnapshot> {
+  if (!isTauriRuntime()) {
+    throw new Error("Native Messaging removal requires the Tauri desktop app.");
+  }
+  return invoke<AutomationSnapshot>("unregister_chrome_bridge");
+}
+
+export async function queueBridgeJourneyPrepNative(
+  journeyId: string
+): Promise<AutomationSnapshot> {
+  if (!isTauriRuntime()) {
+    throw new Error("Chrome extension bridge requires the Tauri desktop app.");
+  }
+  return invoke<AutomationSnapshot>("queue_bridge_journey_prep", { journeyId });
+}
+
+export async function queueBridgePassengerPrepNative(
+  journeyId: string
+): Promise<AutomationSnapshot> {
+  if (!isTauriRuntime()) {
+    throw new Error("Chrome extension bridge requires the Tauri desktop app.");
+  }
+  return invoke<AutomationSnapshot>("queue_bridge_passenger_prep", { journeyId });
 }

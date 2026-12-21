@@ -19,6 +19,11 @@ use crate::journey::{
     evaluate_journey_readiness, validate_journey, validate_journey_against_route, Journey,
     JourneyReadinessReport, RouteValidationReport, RouteValidationStatus,
 };
+use crate::native_host::{
+    native_host_manifest_path, register_windows_native_host, unregister_windows_native_host,
+    validate_extension_id, JourneyPrepPayload, NativeBridgeState, PassengerPrepItem,
+    PassengerPrepPayload, PendingBridgeCommand,
+};
 use crate::schedule::{ist_now, ScheduleJob};
 use crate::scheduler::{
     SchedulerService, SETTING_CLOSE_TO_TRAY, SETTING_NOTIFICATIONS_ENABLED, SETTING_START_MINIMIZED,
@@ -59,6 +64,7 @@ pub struct AutomationSnapshot {
     pub readiness_reports: Vec<JourneyReadinessReport>,
     pub browser_readiness: BrowserReadiness,
     pub chrome_status: ChromeStatus,
+    pub bridge_state: NativeBridgeState,
     pub provider_metadata: ProviderMetadata,
     pub pnr_records: Vec<PnrRecord>,
     pub activity_log: Vec<ActivityEntry>,
@@ -83,6 +89,15 @@ fn build_snapshot(app: &AppHandle, state: &AppState) -> Result<AutomationSnapsho
     let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
     let browser_readiness = state.opener.check_readiness();
     let chrome_status = detect_chrome_status();
+    let mut bridge_state = state.storage.get_bridge_state().unwrap_or_default();
+    if let Ok(app_dir) = app.path().app_data_dir() {
+        bridge_state.host_registered = native_host_manifest_path(&app_dir).exists();
+    }
+    bridge_state.registered_extension_id = state
+        .storage
+        .get_setting("bridge_extension_id")
+        .ok()
+        .flatten();
     let provider_metadata = state.train_provider.metadata();
     let pnr_records = state
         .storage
@@ -107,6 +122,7 @@ fn build_snapshot(app: &AppHandle, state: &AppState) -> Result<AutomationSnapsho
         readiness_reports,
         browser_readiness,
         chrome_status,
+        bridge_state,
         provider_metadata,
         pnr_records,
         activity_log,
@@ -492,6 +508,145 @@ pub fn delete_booking_pnr(
     state
         .storage
         .delete_pnr_record(&id)
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("tatkalx:automation-updated", ());
+    build_snapshot(&app, &state)
+}
+
+#[tauri::command]
+pub fn register_chrome_bridge(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    extension_id: String,
+) -> Result<AutomationSnapshot, String> {
+    let valid_id = validate_extension_id(&extension_id)?;
+    let app_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let exe_path = std::env::current_exe().map_err(|e| e.to_string())?;
+    let _ = register_windows_native_host(&app_dir, &exe_path, &valid_id)?;
+    state
+        .storage
+        .set_setting("bridge_extension_id", &valid_id)
+        .map_err(|e| e.to_string())?;
+    let now = ist_now();
+    let _ = state.storage.insert_activity(&ActivityEntry {
+        id: uuid::Uuid::new_v4().to_string(),
+        timestamp_ist: now.to_rfc3339(),
+        timestamp_ms: now.timestamp_millis(),
+        journey_id: None,
+        job_id: None,
+        level: ActivityLevel::Success,
+        action: "bridge_host_registered".into(),
+        state_transition: None,
+        success: true,
+        message: "Registered Chrome Native Messaging host (com.tatkalx.bridge).".into(),
+    });
+    let _ = app.emit("tatkalx:automation-updated", ());
+    build_snapshot(&app, &state)
+}
+
+#[tauri::command]
+pub fn unregister_chrome_bridge(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AutomationSnapshot, String> {
+    let app_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    unregister_windows_native_host(&app_dir)?;
+    let _ = state.storage.set_setting("bridge_extension_id", "");
+    let _ = app.emit("tatkalx:automation-updated", ());
+    build_snapshot(&app, &state)
+}
+
+#[tauri::command]
+pub fn queue_bridge_journey_prep(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    journey_id: String,
+) -> Result<AutomationSnapshot, String> {
+    let journeys = state.storage.list_journeys().map_err(|e| e.to_string())?;
+    let j = journeys
+        .into_iter()
+        .find(|item| item.id == journey_id)
+        .ok_or_else(|| "Journey not found.".to_string())?;
+    validate_journey(&j).map_err(|e| e.to_string())?;
+
+    let effective_from = j
+        .boarding_station
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&j.from)
+        .to_string();
+    let effective_date = j
+        .boarding_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&j.journey_date)
+        .to_string();
+
+    let cmd = PendingBridgeCommand {
+        command_id: uuid::Uuid::new_v4().to_string(),
+        command_type: "PrepareJourney".into(),
+        journey_prep: Some(JourneyPrepPayload {
+            journey_id: j.id.clone(),
+            from_station: effective_from,
+            to_station: j.to.clone(),
+            journey_date: effective_date,
+            travel_class: serde_json::to_string(&j.travel_class)
+                .unwrap_or_else(|_| "3A".into())
+                .trim_matches('"')
+                .to_string(),
+        }),
+        passenger_prep: None,
+    };
+    state
+        .storage
+        .enqueue_bridge_command(&cmd)
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("tatkalx:automation-updated", ());
+    build_snapshot(&app, &state)
+}
+
+#[tauri::command]
+pub fn queue_bridge_passenger_prep(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    journey_id: String,
+) -> Result<AutomationSnapshot, String> {
+    let journeys = state.storage.list_journeys().map_err(|e| e.to_string())?;
+    let j = journeys
+        .into_iter()
+        .find(|item| item.id == journey_id)
+        .ok_or_else(|| "Journey not found.".to_string())?;
+    validate_journey(&j).map_err(|e| e.to_string())?;
+
+    let passengers = j
+        .passengers
+        .iter()
+        .map(|p| PassengerPrepItem {
+            name: p.name.clone(),
+            age: p.age,
+            gender: match p.gender {
+                crate::journey::Gender::Male => "Male".into(),
+                crate::journey::Gender::Female => "Female".into(),
+                crate::journey::Gender::Transgender => "Transgender".into(),
+            },
+            berth: p.berth.clone(),
+        })
+        .collect();
+
+    let cmd = PendingBridgeCommand {
+        command_id: uuid::Uuid::new_v4().to_string(),
+        command_type: "PreparePassengers".into(),
+        journey_prep: None,
+        passenger_prep: Some(PassengerPrepPayload {
+            journey_id: j.id.clone(),
+            passengers,
+        }),
+    };
+    state
+        .storage
+        .enqueue_bridge_command(&cmd)
         .map_err(|e| e.to_string())?;
     let _ = app.emit("tatkalx:automation-updated", ());
     build_snapshot(&app, &state)

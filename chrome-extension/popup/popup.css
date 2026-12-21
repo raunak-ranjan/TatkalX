@@ -1,0 +1,19 @@
+*{box-sizing:border-box}
+body{margin:0;width:330px;background:#0a0f1a;color:#e8eef7;font:12px/1.45 system-ui,-apple-system,sans-serif}
+.popup{padding:14px;display:grid;gap:12px}
+.head{display:flex;justify-content:space-between;align-items:center}
+.eyebrow{font:700 9px monospace;letter-spacing:1px;color:#7f93ad}
+h1{margin:2px 0 0;font-size:15px}
+.badge{padding:3px 8px;border-radius:999px;font:10px monospace;border:1px solid #354760;background:#131d2e;color:#cbd7ea}
+.badge.connected{border-color:#3a6f48;background:#13261a;color:#b7f486}
+.card{border:1px solid #202e42;background:#101827;border-radius:10px;padding:10px 12px;display:grid;gap:6px}
+.row{display:flex;justify-content:space-between;gap:10px;font-size:11px}
+.row span{color:#8da0ba}
+.row b{text-align:right;overflow-wrap:anywhere}
+.actions{display:grid;gap:6px}
+button{padding:8px 10px;border-radius:8px;border:1px solid #2c3e58;background:#152033;color:#e6eef9;font-size:12px;cursor:pointer}
+button:hover{border-color:#4b71a4}
+button.primary{background:#2459a8;border-color:#3c7ad4;font-weight:600}
+button.danger{border-color:#5a2e38;color:#f3a8b5}
+.note{margin:0;font-size:10px;color:#8fa2bc}
+code{color:#c9dcf7}

@@ -3,6 +3,7 @@ node_modules/
 
 # Frontend build outputs
 dist/
+chrome-extension/dist/
 tsconfig.tsbuildinfo
 
 # Rust / Tauri build outputs

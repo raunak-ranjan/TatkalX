@@ -10,6 +10,7 @@ use thiserror::Error;
 use crate::activity_log::{ActivityEntry, ActivityLevel};
 use crate::copilot::PnrRecord;
 use crate::journey::{validate_journey, Journey, JourneyError, Passenger, TravelClass};
+use crate::native_host::{FieldVerificationResult, NativeBridgeState, PendingBridgeCommand};
 use crate::schedule::{ist_now, CalculationPrecision, ScheduleJob, ScheduleStatus};
 use crate::secure_store::{protect_string, unprotect_string, SecureStoreError};
 use crate::stations::{load_embedded_stations, search_in_memory, StationRecord};
@@ -74,6 +75,17 @@ pub struct RestoreSummary {
     pub job_count: usize,
     pub activity_count: usize,
     pub dpapi_warning: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct BridgeStateUpdate<'a> {
+    pub connected: bool,
+    pub page_state: &'a str,
+    pub event_type: &'a str,
+    pub timestamp_ist: &'a str,
+    pub summary: Option<&'a str>,
+    pub detected_pnr: Option<&'a str>,
+    pub field_results: &'a [FieldVerificationResult],
 }
 
 #[derive(Clone)]
@@ -213,6 +225,23 @@ impl Storage {
                 created_at_ist TEXT NOT NULL,
                 FOREIGN KEY(journey_id) REFERENCES journeys(id) ON DELETE CASCADE
             );
+
+            CREATE TABLE IF NOT EXISTS bridge_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                connected INTEGER NOT NULL DEFAULT 0,
+                page_state TEXT NOT NULL DEFAULT 'UnknownPage',
+                last_event_type TEXT,
+                last_event_ist TEXT,
+                last_summary TEXT,
+                detected_pnr TEXT,
+                field_results_json TEXT NOT NULL DEFAULT '[]'
+            );
+
+            CREATE TABLE IF NOT EXISTS bridge_command_queue (
+                command_id TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
             ",
         )?;
 
@@ -324,7 +353,7 @@ impl Storage {
             }
         }
 
-        tx.execute("PRAGMA user_version = 5", [])?;
+        tx.execute("PRAGMA user_version = 6", [])?;
         tx.commit()?;
         Ok(())
     }
@@ -1160,6 +1189,134 @@ impl Storage {
         conn.execute("DELETE FROM pnr_records WHERE id = ?1", params![id])?;
         Ok(())
     }
+
+    pub fn update_bridge_state(&self, update: &BridgeStateUpdate<'_>) -> Result<(), StorageError> {
+        let fields_json = serde_json::to_string(update.field_results)?;
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        conn.execute(
+            "INSERT INTO bridge_state (id, connected, page_state, last_event_type, last_event_ist, last_summary, detected_pnr, field_results_json)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+                connected = excluded.connected,
+                page_state = excluded.page_state,
+                last_event_type = excluded.last_event_type,
+                last_event_ist = excluded.last_event_ist,
+                last_summary = excluded.last_summary,
+                detected_pnr = COALESCE(excluded.detected_pnr, bridge_state.detected_pnr),
+                field_results_json = excluded.field_results_json",
+            params![
+                i32::from(update.connected),
+                update.page_state,
+                update.event_type,
+                update.timestamp_ist,
+                update.summary,
+                update.detected_pnr,
+                fields_json
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_bridge_state(&self) -> Result<NativeBridgeState, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let pending_count: usize =
+            conn.query_row("SELECT COUNT(*) FROM bridge_command_queue", [], |r| {
+                r.get::<_, i64>(0)
+            })? as usize;
+
+        let row_opt = conn
+            .query_row(
+                "SELECT connected, page_state, last_event_type, last_event_ist, last_summary, detected_pnr, field_results_json
+                 FROM bridge_state WHERE id = 1",
+                [],
+                |r| {
+                    let connected = r.get::<_, i32>(0)? != 0;
+                    let page_state: String = r.get(1)?;
+                    let last_event_type: Option<String> = r.get(2)?;
+                    let last_event_ist: Option<String> = r.get(3)?;
+                    let last_summary: Option<String> = r.get(4)?;
+                    let detected_pnr: Option<String> = r.get(5)?;
+                    let fields_json: String = r.get(6)?;
+                    Ok((
+                        connected,
+                        page_state,
+                        last_event_type,
+                        last_event_ist,
+                        last_summary,
+                        detected_pnr,
+                        fields_json,
+                    ))
+                },
+            )
+            .optional()?;
+
+        match row_opt {
+            Some((
+                connected,
+                page_state,
+                last_event_type,
+                last_event_ist,
+                last_summary,
+                detected_pnr,
+                fields_json,
+            )) => {
+                let field_results: Vec<FieldVerificationResult> =
+                    serde_json::from_str(&fields_json).unwrap_or_default();
+                Ok(NativeBridgeState {
+                    connected,
+                    host_registered: false,
+                    registered_extension_id: None,
+                    page_state,
+                    last_event_type,
+                    last_event_ist,
+                    last_summary,
+                    detected_pnr,
+                    field_results,
+                    pending_command_count: pending_count,
+                })
+            }
+            None => Ok(NativeBridgeState {
+                page_state: "UnknownPage".to_string(),
+                pending_command_count: pending_count,
+                ..NativeBridgeState::default()
+            }),
+        }
+    }
+
+    pub fn enqueue_bridge_command(&self, cmd: &PendingBridgeCommand) -> Result<(), StorageError> {
+        let json = serde_json::to_string(cmd)?;
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        conn.execute(
+            "INSERT INTO bridge_command_queue (command_id, payload_json, created_at_ms)
+             VALUES (?1, ?2, ?3)",
+            params![cmd.command_id, json, ist_now().timestamp_millis()],
+        )?;
+        Ok(())
+    }
+
+    pub fn pop_next_bridge_command(&self) -> Result<Option<PendingBridgeCommand>, StorageError> {
+        let mut conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let row_opt: Option<(String, String)> = tx
+            .query_row(
+                "SELECT command_id, payload_json FROM bridge_command_queue ORDER BY created_at_ms ASC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((id, json)) = row_opt {
+            tx.execute(
+                "DELETE FROM bridge_command_queue WHERE command_id = ?1",
+                params![id],
+            )?;
+            tx.commit()?;
+            let cmd: PendingBridgeCommand = serde_json::from_str(&json)?;
+            Ok(Some(cmd))
+        } else {
+            tx.commit()?;
+            Ok(None)
+        }
+    }
 }
 
 pub fn validate_backup_file(path: &Path) -> Result<BackupMetadata, StorageError> {
@@ -1202,7 +1359,7 @@ pub fn validate_backup_file(path: &Path) -> Result<BackupMetadata, StorageError>
     }
 
     let schema_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if !(1..=5).contains(&schema_version) {
+    if !(1..=6).contains(&schema_version) {
         return Err(StorageError::Backup(format!(
             "Unsupported backup schema version: {schema_version}"
         )));
@@ -1712,7 +1869,7 @@ mod tests {
             let ver: i64 = conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .expect("user_version");
-            assert_eq!(ver, 5);
+            assert_eq!(ver, 6);
         }
 
         let _ = std::fs::remove_file(&db_path);
@@ -1886,7 +2043,7 @@ mod tests {
             let ver: i64 = conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .expect("user_version");
-            assert_eq!(ver, 5);
+            assert_eq!(ver, 6);
         }
 
         let _ = std::fs::remove_file(&db_path);

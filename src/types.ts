@@ -242,6 +242,7 @@ export type AutomationSnapshot = {
   readinessReports: JourneyReadinessReport[];
   browserReadiness: BrowserReadiness;
   chromeStatus: ChromeStatus;
+  bridgeState: NativeBridgeState;
   providerMetadata: ProviderMetadata;
   pnrRecords: PnrRecord[];
   activityLog: ActivityEntry[];
@@ -356,6 +357,25 @@ export type PnrRecord = {
   confirmedByUser: boolean;
   statusNote: string;
   createdAtIst: string;
+};
+
+export type FieldVerificationResult = {
+  field: string;
+  matched: boolean;
+  reason?: string | null;
+};
+
+export type NativeBridgeState = {
+  connected: boolean;
+  hostRegistered: boolean;
+  registeredExtensionId?: string | null;
+  pageState: string;
+  lastEventType?: string | null;
+  lastEventIst?: string | null;
+  lastSummary?: string | null;
+  detectedPnr?: string | null;
+  fieldResults: FieldVerificationResult[];
+  pendingCommandCount: number;
 };
 
 export type PnrDetectionResult = {

@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "TatkalX Companion",
+  "version": "0.1.0",
+  "description": "Privacy-first Chrome companion for TatkalX. Assists with permitted IRCTC journey & passenger form preparation while keeping login, CAPTCHA, OTP, and payment user-controlled.",
+  "permissions": [
+    "storage",
+    "activeTab",
+    "nativeMessaging"
+  ],
+  "host_permissions": [
+    "https://www.irctc.co.in/*"
+  ],
+  "background": {
+    "service_worker": "background/service-worker.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://www.irctc.co.in/*"],
+      "js": ["content/irctc-detector.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_title": "TatkalX Companion"
+  }
+}

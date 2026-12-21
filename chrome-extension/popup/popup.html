@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TatkalX Companion</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="popup">
+      <header class="head">
+        <div>
+          <div class="eyebrow">TATKALX COMPANION</div>
+          <h1>Chrome Bridge</h1>
+        </div>
+        <span id="desktop-badge" class="badge">Disconnected</span>
+      </header>
+
+      <section class="card">
+        <div class="row"><span>Extension</span><b id="ext-status">Ready (MV3)</b></div>
+        <div class="row"><span>TatkalX Desktop</span><b id="desktop-status">Disconnected</b></div>
+        <div class="row"><span>IRCTC Page</span><b id="page-status">UnknownPage</b></div>
+        <div class="row"><span>Preparation</span><b id="prep-status">Idle</b></div>
+        <div class="row"><span>Last Sync</span><b id="last-sync">—</b></div>
+      </section>
+
+      <div class="actions">
+        <button id="btn-connect" class="primary">Connect to TatkalX</button>
+        <button id="btn-check">Check Page Status</button>
+        <button id="btn-prep-journey">Request Journey Preparation</button>
+        <button id="btn-prep-passengers">Request Passenger Preparation</button>
+        <button id="btn-disconnect" class="danger">Disconnect</button>
+      </div>
+
+      <p id="troubleshoot" class="note">
+        If disconnected: open TatkalX Desktop → Booking Copilot → register this extension ID for
+        Native Messaging (<code>com.tatkalx.bridge</code>). Chrome Password Manager continues
+        handling IRCTC credentials natively inside Chrome.
+      </p>
+    </main>
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

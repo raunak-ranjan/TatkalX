@@ -18,7 +18,10 @@ import {
   openIrctcInChromeNative,
   openOfficialIrctcNowNative,
   prepareCopilotPlanNative,
+  queueBridgeJourneyPrepNative,
+  queueBridgePassengerPrepNative,
   quitAppNative,
+  registerChromeBridgeNative,
   restoreDatabaseBackupNative,
   runLatePreparationNative,
   saveBookingPnrNative,
@@ -28,6 +31,7 @@ import {
   setAutostartEnabledNative,
   setSchedulerPausedNative,
   subscribeAutomationEvents,
+  unregisterChromeBridgeNative,
   updateAppSettingsNative,
   validateJourneyRouteNative,
 } from "./backend";
@@ -186,6 +190,18 @@ export default function App() {
       passwordManagerNote: "Checking Google Chrome installation…",
       detail: "Checking Google Chrome…",
     },
+    bridgeState: {
+      connected: false,
+      hostRegistered: false,
+      registeredExtensionId: null,
+      pageState: "UnknownPage",
+      lastEventType: null,
+      lastEventIst: null,
+      lastSummary: null,
+      detectedPnr: null,
+      fieldResults: [],
+      pendingCommandCount: 0,
+    },
     pnrRecords: [],
     activityLog: [],
     paused: false,
@@ -260,6 +276,7 @@ export default function App() {
   const [pnrDetection, setPnrDetection] = useState<PnrDetectionResult | null>(null);
   const [manualPnrInput, setManualPnrInput] = useState("");
   const [manualPnrNote, setManualPnrNote] = useState("");
+  const [bridgeExtensionId, setBridgeExtensionId] = useState("");
 
   const refresh = useCallback(async () => {
     try {
@@ -460,6 +477,43 @@ export default function App() {
       setNotice("Removed saved PNR record.");
     } catch (err) {
       setNotice(`Failed to delete PNR: ${String(err)}`);
+    }
+  }
+
+  async function handleRegisterBridge() {
+    try {
+      const next = await registerChromeBridgeNative(bridgeExtensionId.trim());
+      setSnapshot(next);
+      setNotice("Registered Chrome Native Messaging host (com.tatkalx.bridge).");
+    } catch (err) {
+      setNotice(`Bridge registration failed: ${String(err)}`);
+    }
+  }
+
+  async function handleUnregisterBridge() {
+    try {
+      const next = await unregisterChromeBridgeNative();
+      setSnapshot(next);
+      setNotice("Removed Chrome Native Messaging host registration.");
+    } catch (err) {
+      setNotice(`Bridge removal failed: ${String(err)}`);
+    }
+  }
+
+  async function handleQueueBridgePrep(kind: "journey" | "passengers", journeyId: string) {
+    try {
+      const next =
+        kind === "passengers"
+          ? await queueBridgePassengerPrepNative(journeyId)
+          : await queueBridgeJourneyPrepNative(journeyId);
+      setSnapshot(next);
+      setNotice(
+        kind === "passengers"
+          ? "Queued passenger preparation for Chrome Companion. Click Request Passenger Preparation in the extension popup if needed."
+          : "Queued journey preparation for Chrome Companion."
+      );
+    } catch (err) {
+      setNotice(`Failed to queue Chrome preparation: ${String(err)}`);
     }
   }
 
@@ -1942,6 +1996,103 @@ export default function App() {
                   </span>
                 </div>
                 <p className="calc-note">{snapshot.chromeStatus.passwordManagerNote}</p>
+              </section>
+
+              <section className="provider-status-card" aria-label="Chrome Companion Extension Bridge">
+                <div className="provider-head">
+                  <div>
+                    <b>Chrome Companion Extension Bridge (Native Messaging)</b>
+                    <p className="calc-note">
+                      Load <code>chrome-extension/dist</code> unpacked in{" "}
+                      <code>chrome://extensions</code> (Developer mode), then register its
+                      32-character Extension ID below for <code>com.tatkalx.bridge</code>.
+                    </p>
+                  </div>
+                  <span
+                    className={`precision-badge ${snapshot.bridgeState.connected ? "confirmed" : "estimated"}`}
+                  >
+                    {snapshot.bridgeState.connected ? "Extension Connected" : "Not Connected"}
+                  </span>
+                </div>
+                {!snapshot.bridgeState.connected && (
+                  <div className="uncertainty-banner">
+                    Chrome Companion Extension is not currently connected. Existing copy-assistance
+                    and manual Chrome launch continue working normally without the extension.
+                  </div>
+                )}
+                <div className="capability-row">
+                  <span className="cap-chip">
+                    Host registered: {snapshot.bridgeState.hostRegistered ? "Yes" : "No"}
+                  </span>
+                  <span className="cap-chip">
+                    IRCTC page state: {snapshot.bridgeState.pageState}
+                  </span>
+                  <span className="cap-chip">
+                    Last event: {snapshot.bridgeState.lastEventType ?? "None"}
+                  </span>
+                  <span className="cap-chip">
+                    Queued commands: {snapshot.bridgeState.pendingCommandCount}
+                  </span>
+                </div>
+                {snapshot.bridgeState.lastSummary && (
+                  <p className="calc-note">{snapshot.bridgeState.lastSummary}</p>
+                )}
+                {snapshot.bridgeState.fieldResults.length > 0 && (
+                  <div className="route-stops-list" aria-label="Bridge field verification results">
+                    {snapshot.bridgeState.fieldResults.map((fr, idx) => (
+                      <div key={`${fr.field}-${idx}`} className="route-stop-row">
+                        <span>
+                          <b>{fr.field}:</b> {fr.matched ? "Verified" : fr.reason ?? "Manual check"}
+                        </span>
+                        <span className={`precision-badge ${fr.matched ? "confirmed" : "estimated"}`}>
+                          {fr.matched ? "Matched" : "Manual"}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <div className="pnr-save-row">
+                  <input
+                    value={bridgeExtensionId}
+                    placeholder={
+                      snapshot.bridgeState.registeredExtensionId ??
+                      "32-char Chrome Extension ID (a-p)"
+                    }
+                    onChange={(e) => setBridgeExtensionId(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="secondary-btn"
+                    onClick={() => void handleRegisterBridge()}
+                  >
+                    Register Native Host
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary-btn"
+                    onClick={() => void handleUnregisterBridge()}
+                  >
+                    Unregister Host
+                  </button>
+                </div>
+                {active && (
+                  <div className="backup-actions">
+                    <button
+                      type="button"
+                      className="secondary-btn"
+                      onClick={() => void handleQueueBridgePrep("journey", active.id)}
+                    >
+                      Send Journey Prep to Chrome
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary-btn"
+                      onClick={() => void handleQueueBridgePrep("passengers", active.id)}
+                    >
+                      Send Passenger Prep to Chrome
+                    </button>
+                  </div>
+                )}
               </section>
 
               <section className="provider-status-card" aria-label="Login and Chrome Password Manager">

@@ -3,6 +3,7 @@ pub mod browser;
 pub mod commands;
 pub mod copilot;
 pub mod journey;
+pub mod native_host;
 pub mod notifications;
 pub mod schedule;
 pub mod scheduler;
@@ -129,6 +130,10 @@ pub fn run() {
             commands::detect_booking_pnr,
             commands::save_booking_pnr,
             commands::delete_booking_pnr,
+            commands::register_chrome_bridge,
+            commands::unregister_chrome_bridge,
+            commands::queue_bridge_journey_prep,
+            commands::queue_bridge_passenger_prep,
         ])
         .run(tauri::generate_context!())
         .expect("error while running TatkalX");
