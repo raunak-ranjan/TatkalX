@@ -136,6 +136,12 @@ export type ProviderCapabilities = {
   supportsSeatAvailability: boolean;
 };
 
+export type ProviderHealth =
+  | "healthy"
+  | "degraded"
+  | "offlineReference"
+  | "unconfigured";
+
 export type ProviderMetadata = {
   providerId: string;
   providerName: string;
@@ -143,6 +149,8 @@ export type ProviderMetadata = {
   isLive: boolean;
   freshnessWindowMinutes: number;
   capabilities: ProviderCapabilities;
+  healthStatus: ProviderHealth;
+  credentialsConfigured: boolean;
   statusNote: string;
 };
 

@@ -171,6 +171,8 @@ const DEFAULT_PREVIEW_PROVIDER_METADATA: ProviderMetadata = {
     supportsRunningStatus: false,
     supportsSeatAvailability: false,
   },
+  healthStatus: "offlineReference",
+  credentialsConfigured: false,
   statusNote: "Web preview mode. Launch the Tauri desktop app for SQLite caching and offline reference lookups.",
 };
 
@@ -315,7 +317,10 @@ export async function searchTrainsNative(query: TrainSearchQuery): Promise<Train
   return invoke<TrainSearchResponse>("search_trains", { query });
 }
 
-export async function lookupTrainNative(trainNumber: string): Promise<TrainLookupResponse> {
+export async function lookupTrainNative(
+  trainNumber: string,
+  forceRefresh = false
+): Promise<TrainLookupResponse> {
   if (!isTauriRuntime()) {
     return {
       trainNumber,
@@ -327,7 +332,7 @@ export async function lookupTrainNative(trainNumber: string): Promise<TrainLooku
       notice: "Train lookup requires the Tauri desktop backend. Enter route details manually.",
     };
   }
-  return invoke<TrainLookupResponse>("lookup_train", { trainNumber });
+  return invoke<TrainLookupResponse>("lookup_train", { trainNumber, forceRefresh });
 }
 
 export async function validateJourneyRouteNative(

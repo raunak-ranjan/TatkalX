@@ -191,6 +191,8 @@ export default function App() {
         supportsRunningStatus: false,
         supportsSeatAvailability: false,
       },
+      healthStatus: "offlineReference",
+      credentialsConfigured: false,
       statusNote: "Loading provider metadata…",
     },
   });
@@ -479,13 +481,13 @@ export default function App() {
     }
   }
 
-  async function handleLookupTrain() {
+  async function handleLookupTrain(forceRefresh = false) {
     if (!/^\d{5}$/.test(form.trainNumber.trim())) {
       setNotice("Enter a 5-digit train number before looking up.");
       return;
     }
     try {
-      const res = await lookupTrainNative(form.trainNumber.trim());
+      const res = await lookupTrainNative(form.trainNumber.trim(), forceRefresh);
       setTrainLookup(res);
       if (res.schedule) {
         const s = res.schedule;
@@ -1341,6 +1343,15 @@ export default function App() {
                   <span className="cap-chip">
                     Train routes: {snapshot.providerMetadata.capabilities.supportsTrainRoutes ? "Reference / Cached" : "Unavailable"}
                   </span>
+                  <span className="cap-chip">
+                    Health: {snapshot.providerMetadata.healthStatus}
+                  </span>
+                  <span className="cap-chip">
+                    External key:{" "}
+                    {snapshot.providerMetadata.credentialsConfigured
+                      ? "Configured"
+                      : "Not configured"}
+                  </span>
                   <span className="cap-chip cap-unavailable">
                     Running status: {snapshot.providerMetadata.capabilities.supportsRunningStatus ? "Available" : "Unavailable (No CRIS API)"}
                   </span>
@@ -1931,26 +1942,49 @@ export default function App() {
               <div className="provider-box">
                 <div className="provider-head">
                   <b>{trainLookup.providerName}</b>
-                  <span className={`precision-badge ${trainLookup.isLive ? "confirmed" : "estimated"}`}>
-                    {trainLookup.schedule
-                      ? freshnessLabel(trainLookup.schedule.freshness, trainLookup.isLive)
-                      : "Unavailable"}
-                  </span>
+                  <div className="backup-actions">
+                    <span className={`precision-badge ${trainLookup.isLive ? "confirmed" : "estimated"}`}>
+                      {trainLookup.schedule
+                        ? freshnessLabel(trainLookup.schedule.freshness, trainLookup.isLive)
+                        : "Unavailable"}
+                    </span>
+                    <button
+                      type="button"
+                      className="secondary-btn"
+                      onClick={() => void handleLookupTrain(true)}
+                    >
+                      Refresh
+                    </button>
+                  </div>
                 </div>
                 <p>{trainLookup.notice}</p>
                 {trainLookup.schedule && (
                   <>
                     <small className="provider-meta">
                       Origin: {trainLookup.schedule.originStation} →{" "}
-                      {trainLookup.schedule.destinationStation} · Retrieved{" "}
-                      {fmtIstIso(trainLookup.schedule.retrievedAtIst)}
+                      {trainLookup.schedule.destinationStation}
+                      {trainLookup.schedule.originDepartureTime
+                        ? ` · Origin Dep ${trainLookup.schedule.originDepartureTime}`
+                        : ""}
+                      {trainLookup.schedule.operatingDays?.length
+                        ? ` · Runs: ${trainLookup.schedule.operatingDays.join(", ")}`
+                        : ""}
+                      {" · "}Updated {fmtIstIso(trainLookup.schedule.retrievedAtIst)}
                     </small>
-                    <div className="route-chips">
+                    <div className="route-stops-list" aria-label="Train route and timings">
                       {trainLookup.schedule.route.map((stop) => (
-                        <span key={stop.sequence} className="route-chip">
-                          {stop.sequence}. {stop.stationCode}
-                          {stop.dayOffset > 0 ? ` (+${stop.dayOffset}d)` : ""}
-                        </span>
+                        <div key={stop.sequence} className="route-stop-row">
+                          <span>
+                            <b>
+                              {stop.sequence}. {stop.stationCode}
+                            </b>{" "}
+                            {stop.stationName}
+                          </span>
+                          <small>
+                            Arr {stop.arrivalTime ?? "Origin"} · Dep {stop.departureTime ?? "Term"}
+                            {stop.dayOffset > 0 ? ` (+${stop.dayOffset}d)` : ""}
+                          </small>
+                        </div>
                       ))}
                     </div>
                   </>

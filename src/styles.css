@@ -122,4 +122,7 @@
 .modal-actions{display:flex;justify-content:flex-end;gap:10px;margin-top:16px;flex-wrap:wrap}
 button:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible{outline:2px solid #7fb3ff;outline-offset:2px}
 .train-title b,.journey-card-top,.ops-card strong{overflow-wrap:anywhere}
+.route-stops-list{display:grid;gap:4px;margin-top:6px;max-height:170px;overflow-y:auto;padding-right:4px}
+.route-stop-row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:5px 8px;border-radius:6px;background:#111c2d;border:1px solid #22334a;font-size:11px;color:#d6e2f2}
+.route-stop-row small{font:10px 'DM Mono';color:#8da0ba;white-space:nowrap}
 @media(max-width:750px){.settings-grid,.log-filters{grid-template-columns:1fr}.passenger-edit{grid-template-columns:20px 1fr 55px 28px}}

@@ -1,3 +1,7 @@
+use std::collections::VecDeque;
+use std::fmt;
+use std::sync::Mutex;
+
 use chrono::{DateTime, Duration};
 use chrono_tz::Asia::Kolkata;
 use chrono_tz::Tz;
@@ -29,6 +33,15 @@ pub struct ProviderCapabilities {
     pub supports_seat_availability: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProviderHealth {
+    Healthy,
+    Degraded,
+    OfflineReference,
+    Unconfigured,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderMetadata {
@@ -38,7 +51,70 @@ pub struct ProviderMetadata {
     pub is_live: bool,
     pub freshness_window_minutes: i64,
     pub capabilities: ProviderCapabilities,
+    pub health_status: ProviderHealth,
+    pub credentials_configured: bool,
     pub status_note: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProviderConfig {
+    pub api_url: Option<String>,
+    pub api_key: Option<String>,
+    pub timeout_ms: u64,
+    pub max_retries: u32,
+    pub base_backoff_ms: u64,
+    pub rate_limit_per_minute: u32,
+    pub cache_ttl_minutes: i64,
+}
+
+impl Default for ProviderConfig {
+    fn default() -> Self {
+        Self {
+            api_url: None,
+            api_key: None,
+            timeout_ms: 8_000,
+            max_retries: 2,
+            base_backoff_ms: 250,
+            rate_limit_per_minute: 30,
+            cache_ttl_minutes: DEFAULT_CACHE_TTL_MINUTES,
+        }
+    }
+}
+
+impl fmt::Debug for ProviderConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderConfig")
+            .field("api_url", &self.api_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("timeout_ms", &self.timeout_ms)
+            .field("max_retries", &self.max_retries)
+            .field("base_backoff_ms", &self.base_backoff_ms)
+            .field("rate_limit_per_minute", &self.rate_limit_per_minute)
+            .field("cache_ttl_minutes", &self.cache_ttl_minutes)
+            .finish()
+    }
+}
+
+impl ProviderConfig {
+    pub fn from_env() -> Self {
+        let api_url = std::env::var("TATKALX_RAILWAY_API_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let api_key = std::env::var("TATKALX_RAILWAY_API_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self {
+            api_url,
+            api_key,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_configured(&self) -> bool {
+        self.api_url.is_some() && self.api_key.is_some()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +208,8 @@ pub struct TrainLookupResponse {
 pub enum TrainProviderError {
     #[error("Train number must be exactly 5 digits.")]
     InvalidTrainNumber,
+    #[error("Provider authentication failed (verify API key configuration).")]
+    AuthenticationFailed,
     #[error("Train data provider timed out after {timeout_ms}ms.")]
     Timeout { timeout_ms: u64 },
     #[error("Rate limit exceeded; retry after {retry_after_secs}s.")]
@@ -157,6 +235,12 @@ pub trait TrainDataProvider: Send + Sync {
             is_live: self.is_live_provider(),
             freshness_window_minutes: DEFAULT_CACHE_TTL_MINUTES,
             capabilities: self.capabilities(),
+            health_status: if self.is_live_provider() {
+                ProviderHealth::Healthy
+            } else {
+                ProviderHealth::OfflineReference
+            },
+            credentials_configured: external_provider_key_configured(),
             status_note: if self.is_live_provider() {
                 "Authorized live railway data provider active.".to_string()
             } else {
@@ -260,13 +344,100 @@ pub fn evaluate_cache_freshness(
 /// (`TATKALX_RAILWAY_API_URL`, `TATKALX_RAILWAY_API_KEY`) are configured without
 /// ever returning or logging the secret key itself.
 pub fn external_provider_key_configured() -> bool {
-    let has_url = std::env::var("TATKALX_RAILWAY_API_URL")
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false);
-    let has_key = std::env::var("TATKALX_RAILWAY_API_KEY")
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false);
-    has_url && has_key
+    ProviderConfig::from_env().is_configured()
+}
+
+pub fn redact_api_key_in_text(input: &str, api_key: Option<&str>) -> String {
+    let mut out = input.to_string();
+    if let Some(key) = api_key {
+        let trimmed = key.trim();
+        if !trimmed.is_empty() {
+            out = out.replace(trimmed, "[REDACTED]");
+        }
+    }
+    out
+}
+
+pub struct SlidingWindowRateLimiter {
+    max_requests: usize,
+    window: std::time::Duration,
+    timestamps: Mutex<VecDeque<std::time::Instant>>,
+}
+
+impl SlidingWindowRateLimiter {
+    pub fn new(max_requests: usize, window: std::time::Duration) -> Self {
+        Self {
+            max_requests: max_requests.max(1),
+            window,
+            timestamps: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    pub fn try_acquire_at(&self, now: std::time::Instant) -> Result<(), TrainProviderError> {
+        let mut guard =
+            self.timestamps
+                .lock()
+                .map_err(|_| TrainProviderError::ProviderUnavailable {
+                    reason: "Rate limiter lock poisoned.".to_string(),
+                })?;
+        while let Some(&front) = guard.front() {
+            if now.duration_since(front) >= self.window {
+                guard.pop_front();
+            } else {
+                break;
+            }
+        }
+        if guard.len() >= self.max_requests {
+            let oldest = guard.front().copied().unwrap_or(now);
+            let remaining = self
+                .window
+                .saturating_sub(now.duration_since(oldest))
+                .as_secs()
+                .max(1);
+            return Err(TrainProviderError::RateLimited {
+                retry_after_secs: remaining,
+            });
+        }
+        guard.push_back(now);
+        Ok(())
+    }
+}
+
+pub fn execute_with_retry<T, F, S>(
+    max_retries: u32,
+    base_backoff_ms: u64,
+    mut op: F,
+    mut sleep_fn: S,
+) -> Result<T, TrainProviderError>
+where
+    F: FnMut() -> Result<T, TrainProviderError>,
+    S: FnMut(u64),
+{
+    let mut attempt = 0u32;
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(err) => {
+                let retryable = matches!(
+                    err,
+                    TrainProviderError::Timeout { .. }
+                        | TrainProviderError::RateLimited { .. }
+                        | TrainProviderError::ProviderUnavailable { .. }
+                );
+                if !retryable || attempt >= max_retries {
+                    return Err(err);
+                }
+                let backoff_ms = match err {
+                    TrainProviderError::RateLimited { retry_after_secs } => {
+                        retry_after_secs.saturating_mul(1000)
+                    }
+                    _ => base_backoff_ms.saturating_mul(1u64 << attempt.min(6)),
+                };
+                sleep_fn(backoff_ms);
+                attempt += 1;
+            }
+        }
+    }
 }
 
 /// Offline reference fixture provider for development, deterministic testing,
@@ -684,6 +855,7 @@ mod tests {
         fn clone_for_test(&self) -> Self {
             match self {
                 Self::InvalidTrainNumber => Self::InvalidTrainNumber,
+                Self::AuthenticationFailed => Self::AuthenticationFailed,
                 Self::Timeout { timeout_ms } => Self::Timeout {
                     timeout_ms: *timeout_ms,
                 },
@@ -796,5 +968,76 @@ mod tests {
     fn sanitizes_untrusted_provider_strings() {
         let dirty = "  Howrah\n\r\tExpress\0  ";
         assert_eq!(sanitize_provider_text(dirty, 50), "HowrahExpress");
+    }
+
+    #[test]
+    fn redacts_api_key_in_debug_and_error_text() {
+        let cfg = ProviderConfig {
+            api_url: Some("https://api.example.test/v1".into()),
+            api_key: Some("super-secret-rail-key-999".into()),
+            ..ProviderConfig::default()
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("super-secret-rail-key-999"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        let err_msg = "HTTP 401 for key=super-secret-rail-key-999";
+        let sanitized = redact_api_key_in_text(err_msg, cfg.api_key.as_deref());
+        assert_eq!(sanitized, "HTTP 401 for key=[REDACTED]");
+    }
+
+    #[test]
+    fn sliding_window_rate_limiter_enforces_limit_and_resets() {
+        let limiter = SlidingWindowRateLimiter::new(2, std::time::Duration::from_secs(60));
+        let t0 = std::time::Instant::now();
+        assert!(limiter.try_acquire_at(t0).is_ok());
+        assert!(limiter
+            .try_acquire_at(t0 + std::time::Duration::from_secs(10))
+            .is_ok());
+        assert!(matches!(
+            limiter.try_acquire_at(t0 + std::time::Duration::from_secs(20)),
+            Err(TrainProviderError::RateLimited { .. })
+        ));
+        assert!(limiter
+            .try_acquire_at(t0 + std::time::Duration::from_secs(61))
+            .is_ok());
+    }
+
+    #[test]
+    fn retry_uses_exponential_backoff_and_does_not_retry_auth_errors() {
+        let mut attempts = 0u32;
+        let mut sleeps = Vec::new();
+        let res = execute_with_retry(
+            2,
+            100,
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(TrainProviderError::Timeout { timeout_ms: 500 })
+                } else {
+                    Ok("recovered")
+                }
+            },
+            |ms| sleeps.push(ms),
+        );
+        assert_eq!(res.unwrap(), "recovered");
+        assert_eq!(attempts, 3);
+        assert_eq!(sleeps, vec![100, 200]);
+
+        let mut auth_attempts = 0u32;
+        let auth_res: Result<(), TrainProviderError> = execute_with_retry(
+            3,
+            100,
+            || {
+                auth_attempts += 1;
+                Err(TrainProviderError::AuthenticationFailed)
+            },
+            |_| {},
+        );
+        assert_eq!(auth_attempts, 1);
+        assert_eq!(
+            auth_res.unwrap_err(),
+            TrainProviderError::AuthenticationFailed
+        );
     }
 }

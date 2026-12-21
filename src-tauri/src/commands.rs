@@ -157,7 +157,26 @@ pub fn search_trains(
 pub fn lookup_train(
     state: State<'_, AppState>,
     train_number: String,
+    force_refresh: Option<bool>,
 ) -> Result<TrainLookupResponse, String> {
+    let bypass_cache = force_refresh.unwrap_or(false);
+    if !bypass_cache {
+        if let Ok(Some(mut cached)) = state.storage.get_cached_train_route(&train_number) {
+            if cached.freshness == FreshnessStatus::Cached {
+                cached.is_live = false;
+                return Ok(TrainLookupResponse {
+                    train_number: cached.train_number.clone(),
+                    schedule: Some(cached),
+                    provider_id: state.train_provider.provider_id().to_string(),
+                    provider_name: state.train_provider.provider_name().to_string(),
+                    is_live: false,
+                    manual_fallback_required: false,
+                    notice: "Loaded fresh cached route (click Refresh to re-query provider)."
+                        .to_string(),
+                });
+            }
+        }
+    }
     let mut res = lookup_with_fallback(state.train_provider.as_ref(), &train_number);
     if let Some(ref schedule) = res.schedule {
         let _ = state.storage.cache_train_route(schedule);

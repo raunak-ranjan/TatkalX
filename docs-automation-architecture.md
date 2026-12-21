@@ -33,7 +33,8 @@ Exceptional states: `Missed`, `Failed`, `Cancelled`. A job must have an idempote
 ## Compliance boundary
 No CAPTCHA/OTP bypass, bot-detection evasion, fingerprint spoofing, hidden API usage, automated booking submission, or payment approval. All IRCTC protected steps remain user-operated.
 
-## Railway Data Provider & Caching (Milestone 2F)
-- **Trait & Capabilities (`src-tauri/src/train_provider.rs`)**: `TrainDataProvider` separates `search_trains`, `lookup_train`, and `running_status` behind `ProviderCapabilities` (`supports_station_search`, `supports_train_search`, `supports_train_routes`, `supports_running_status`, `supports_seat_availability`).
-- **Freshness & Cache TTL**: `FreshnessStatus` distinguishes `live`, `cached`, `stale`, `offlineReference`, `unverified`, and `unavailable`. `train_routes_cache` (`PRAGMA user_version = 4`) stores `provider_id` and `ttl_minutes`, re-evaluating freshness against `Asia/Kolkata` wall time on read and never promoting cached or offline data to `live`.
+## Railway Data Provider & Caching (Milestone 2F / 3A)
+- **Trait, Config & Capabilities (`src-tauri/src/train_provider.rs`)**: `TrainDataProvider` separates `search_trains`, `lookup_train`, and `lookup_running_status` behind `ProviderCapabilities` and `ProviderHealth`. `ProviderConfig` reads `TATKALX_RAILWAY_API_URL` / `TATKALX_RAILWAY_API_KEY` from backend env vars and redacts keys in `Debug` and `redact_api_key_in_text`.
+- **Resilience (`SlidingWindowRateLimiter`, `execute_with_retry`)**: Enforces configurable sliding-window rate limits and retries transient errors (`Timeout`, `RateLimited`, `ProviderUnavailable`) with exponential backoff while never retrying `AuthenticationFailed` or `InvalidTrainNumber`.
+- **Freshness & Cache TTL**: `FreshnessStatus` distinguishes `live`, `cached`, `stale`, `offlineReference`, `unverified`, and `unavailable`. `lookup_train` serves non-stale cached routes unless `force_refresh = Some(true)` is requested, and never promotes cached or offline data to `live`.
 - **Fallback Safety**: Provider errors, timeouts, or missing `TATKALX_RAILWAY_API_URL`/`TATKALX_RAILWAY_API_KEY` configuration fall back to cached or offline reference results without modifying or corrupting saved journeys or encrypted passenger payloads.
