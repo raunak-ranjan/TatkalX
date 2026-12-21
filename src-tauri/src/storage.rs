@@ -8,6 +8,7 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::activity_log::{ActivityEntry, ActivityLevel};
+use crate::copilot::PnrRecord;
 use crate::journey::{validate_journey, Journey, JourneyError, Passenger, TravelClass};
 use crate::schedule::{ist_now, CalculationPrecision, ScheduleJob, ScheduleStatus};
 use crate::secure_store::{protect_string, unprotect_string, SecureStoreError};
@@ -200,6 +201,18 @@ impl Storage {
                 freshness TEXT NOT NULL,
                 ttl_minutes INTEGER NOT NULL DEFAULT 1440
             );
+
+            CREATE TABLE IF NOT EXISTS pnr_records (
+                id TEXT PRIMARY KEY,
+                journey_id TEXT NOT NULL,
+                pnr_number TEXT NOT NULL,
+                train_number TEXT NOT NULL,
+                journey_date TEXT NOT NULL,
+                confirmed_by_user INTEGER NOT NULL DEFAULT 1,
+                status_note TEXT NOT NULL,
+                created_at_ist TEXT NOT NULL,
+                FOREIGN KEY(journey_id) REFERENCES journeys(id) ON DELETE CASCADE
+            );
             ",
         )?;
 
@@ -311,7 +324,7 @@ impl Storage {
             }
         }
 
-        tx.execute("PRAGMA user_version = 4", [])?;
+        tx.execute("PRAGMA user_version = 5", [])?;
         tx.commit()?;
         Ok(())
     }
@@ -1076,6 +1089,77 @@ impl Storage {
             dpapi_warning: meta.dpapi_warning,
         })
     }
+
+    pub fn save_pnr_record(&self, record: &PnrRecord) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        conn.execute(
+            "INSERT INTO pnr_records (id, journey_id, pnr_number, train_number, journey_date, confirmed_by_user, status_note, created_at_ist)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                pnr_number = excluded.pnr_number,
+                status_note = excluded.status_note,
+                confirmed_by_user = excluded.confirmed_by_user",
+            params![
+                record.id,
+                record.journey_id,
+                record.pnr_number,
+                record.train_number,
+                record.journey_date,
+                i32::from(record.confirmed_by_user),
+                record.status_note,
+                record.created_at_ist
+            ],
+        )?;
+        drop(conn);
+        let now = ist_now();
+        let _ = self.insert_activity(&ActivityEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            timestamp_ist: now.to_rfc3339(),
+            timestamp_ms: now.timestamp_millis(),
+            journey_id: Some(record.journey_id.clone()),
+            job_id: None,
+            level: ActivityLevel::Success,
+            action: "pnr_saved".into(),
+            state_transition: None,
+            success: true,
+            message: format!(
+                "Saved user-confirmed PNR for train {} ({}).",
+                record.train_number, record.journey_date
+            ),
+        });
+        Ok(())
+    }
+
+    pub fn list_pnr_records(&self) -> Result<Vec<PnrRecord>, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, journey_id, pnr_number, train_number, journey_date, confirmed_by_user, status_note, created_at_ist
+             FROM pnr_records ORDER BY created_at_ist DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(PnrRecord {
+                id: r.get(0)?,
+                journey_id: r.get(1)?,
+                pnr_number: r.get(2)?,
+                train_number: r.get(3)?,
+                journey_date: r.get(4)?,
+                confirmed_by_user: r.get::<_, i32>(5)? != 0,
+                status_note: r.get(6)?,
+                created_at_ist: r.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_pnr_record(&self, id: &str) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        conn.execute("DELETE FROM pnr_records WHERE id = ?1", params![id])?;
+        Ok(())
+    }
 }
 
 pub fn validate_backup_file(path: &Path) -> Result<BackupMetadata, StorageError> {
@@ -1118,7 +1202,7 @@ pub fn validate_backup_file(path: &Path) -> Result<BackupMetadata, StorageError>
     }
 
     let schema_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if !(1..=4).contains(&schema_version) {
+    if !(1..=5).contains(&schema_version) {
         return Err(StorageError::Backup(format!(
             "Unsupported backup schema version: {schema_version}"
         )));
@@ -1628,7 +1712,7 @@ mod tests {
             let ver: i64 = conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .expect("user_version");
-            assert_eq!(ver, 4);
+            assert_eq!(ver, 5);
         }
 
         let _ = std::fs::remove_file(&db_path);
@@ -1802,7 +1886,7 @@ mod tests {
             let ver: i64 = conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .expect("user_version");
-            assert_eq!(ver, 4);
+            assert_eq!(ver, 5);
         }
 
         let _ = std::fs::remove_file(&db_path);
@@ -1967,5 +2051,31 @@ mod tests {
         assert!(meta.dpapi_warning.is_some());
 
         let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn pnr_records_persist_without_pii_in_activity_logs() {
+        let store = Storage::open_in_memory().expect("db");
+        let journey = make_journey();
+        store.upsert_journey(&journey).expect("save journey");
+
+        let pnr = crate::copilot::build_pnr_record(
+            &journey.id,
+            "4123456789",
+            &journey.train_number,
+            &journey.journey_date,
+            "",
+        )
+        .expect("build pnr");
+        store.save_pnr_record(&pnr).expect("save pnr");
+
+        let list = store.list_pnr_records().expect("list pnr");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].pnr_number, "4123456789");
+        assert!(list[0].confirmed_by_user);
+
+        let logs = store.list_activity(10).expect("logs");
+        assert!(!logs.is_empty());
+        assert!(!logs[0].message.contains("Riya Sen"));
     }
 }

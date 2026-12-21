@@ -241,12 +241,14 @@ export type AutomationSnapshot = {
   jobs: ScheduleJob[];
   readinessReports: JourneyReadinessReport[];
   browserReadiness: BrowserReadiness;
+  chromeStatus: ChromeStatus;
+  providerMetadata: ProviderMetadata;
+  pnrRecords: PnrRecord[];
   activityLog: ActivityEntry[];
   paused: boolean;
   protectionMode: string;
   autostartEnabled: boolean;
   settings: AppSettings;
-  providerMetadata: ProviderMetadata;
 };
 
 export type BackupMetadata = {
@@ -282,4 +284,84 @@ export type RestoreSummary = {
   jobCount: number;
   activityCount: number;
   dpapiWarning?: string | null;
+};
+
+export type ChromeStatus = {
+  installed: boolean;
+  executablePath?: string | null;
+  isRunning: boolean;
+  isDefaultHttpsBrowser: boolean;
+  tabReuseSupported: boolean;
+  passwordManagerNote: string;
+  detail: string;
+};
+
+export type CopilotLoginState =
+  | "browserNotAvailable"
+  | "browserLaunching"
+  | "loginPageDetected"
+  | "credentialsAvailableInChrome"
+  | "authenticationRequired"
+  | "waitingForCaptcha"
+  | "waitingForOtp"
+  | "authenticationInProgress"
+  | "authenticated"
+  | "sessionExpired"
+  | "unknownPage"
+  | "connectionError";
+
+export type CopilotStepStatus =
+  | "ready"
+  | "inProgress"
+  | "waitingForYou"
+  | "attentionRequired"
+  | "completed"
+  | "failed";
+
+export type CopilotFieldCheck = {
+  fieldKey: string;
+  label: string;
+  valuePreview: string;
+  filled: boolean;
+  fillMode: string;
+  note: string;
+};
+
+export type CopilotPassengerPrep = {
+  index: number;
+  name: string;
+  age: number;
+  gender: Passenger["gender"];
+  berth: string;
+  valid: boolean;
+};
+
+export type CopilotPreparationPlan = {
+  journeyId: string;
+  readyForAssistedPrep: boolean;
+  stepStatus: CopilotStepStatus;
+  blockers: string[];
+  journeyFields: CopilotFieldCheck[];
+  passengers: CopilotPassengerPrep[];
+  manualOnlyFields: string[];
+  finalReviewChecklist: string[];
+};
+
+export type PnrRecord = {
+  id: string;
+  journeyId: string;
+  pnrNumber: string;
+  trainNumber: string;
+  journeyDate: string;
+  confirmedByUser: boolean;
+  statusNote: string;
+  createdAtIst: string;
+};
+
+export type PnrDetectionResult = {
+  detectedPnr?: string | null;
+  confirmedEvidenceFound: boolean;
+  requiresUserConfirmation: boolean;
+  message: string;
+  liveTrackingAvailable: boolean;
 };

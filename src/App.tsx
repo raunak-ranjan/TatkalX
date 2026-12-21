@@ -5,7 +5,9 @@ import {
   completeScheduleJobNative,
   computeIstOpeningPreview,
   createDatabaseBackupNative,
+  deleteBookingPnrNative,
   deleteJourneyNative,
+  detectBookingPnrNative,
   duplicateJourneyNative,
   hideMainWindowNative,
   isTauriRuntime,
@@ -13,10 +15,13 @@ import {
   loadAutomationSnapshot,
   lookupTrainNative,
   normalizeJourney,
+  openIrctcInChromeNative,
   openOfficialIrctcNowNative,
+  prepareCopilotPlanNative,
   quitAppNative,
   restoreDatabaseBackupNative,
   runLatePreparationNative,
+  saveBookingPnrNative,
   saveJourneyNative,
   searchStationsNative,
   searchTrainsNative,
@@ -29,10 +34,14 @@ import {
 import type {
   AutomationSnapshot,
   BackupMetadata,
+  CopilotLoginState,
+  CopilotPreparationPlan,
+  CopilotStepStatus,
   FreshnessStatus,
   Journey,
   JourneyReadinessReport,
   Passenger,
+  PnrDetectionResult,
   RouteValidationReport,
   ScheduleJob,
   ScheduleStatus,
@@ -168,6 +177,16 @@ export default function App() {
       handler: null,
       detail: "Checking default browser…",
     },
+    chromeStatus: {
+      installed: false,
+      executablePath: null,
+      isRunning: false,
+      isDefaultHttpsBrowser: false,
+      tabReuseSupported: false,
+      passwordManagerNote: "Checking Google Chrome installation…",
+      detail: "Checking Google Chrome…",
+    },
+    pnrRecords: [],
     activityLog: [],
     paused: false,
     protectionMode: "Loading local store…",
@@ -201,7 +220,9 @@ export default function App() {
   const [modal, setModal] = useState(false);
   const [editing, setEditing] = useState<string | null>(null);
   const [form, setForm] = useState<JourneyForm>(emptyForm());
-  const [tab, setTab] = useState<"overview" | "journeys" | "automation" | "passengers" | "readiness">("overview");
+  const [tab, setTab] = useState<
+    "overview" | "journeys" | "automation" | "copilot" | "passengers" | "readiness"
+  >("overview");
   const [notice, setNotice] = useState("");
   const [check, setCheck] = useState([true, false, false, false]);
   const [trainLookup, setTrainLookup] = useState<TrainLookupResponse | null>(null);
@@ -216,6 +237,29 @@ export default function App() {
   const [backups, setBackups] = useState<BackupMetadata[]>([]);
   const [backupBusy, setBackupBusy] = useState(false);
   const [pendingRestore, setPendingRestore] = useState<BackupMetadata | null>(null);
+  const [copilotLoginState, setCopilotLoginState] =
+    useState<CopilotLoginState>("browserLaunching");
+  const [copilotStepStatus, setCopilotStepStatus] = useState<CopilotStepStatus>("ready");
+  const [copilotMessage, setCopilotMessage] = useState(
+    "Select a prepared journey and open official IRCTC in your existing Chrome profile."
+  );
+  const [copilotPlan, setCopilotPlan] = useState<CopilotPreparationPlan | null>(null);
+  const [copilotChecklistDone, setCopilotChecklistDone] = useState<boolean[]>([
+    false,
+    false,
+    false,
+    false,
+  ]);
+  const [retryAttempt, setRetryAttempt] = useState(0);
+  const [retryActive, setRetryActive] = useState(false);
+  const [retryCountdownSec, setRetryCountdownSec] = useState(0);
+  const [retryMessage, setRetryMessage] = useState(
+    "Network recovery idle. Bounded backoff (2.5s–30s, max 4 retries) stops before CAPTCHA/OTP or uncertain submissions."
+  );
+  const [pnrPasteText, setPnrPasteText] = useState("");
+  const [pnrDetection, setPnrDetection] = useState<PnrDetectionResult | null>(null);
+  const [manualPnrInput, setManualPnrInput] = useState("");
+  const [manualPnrNote, setManualPnrNote] = useState("");
 
   const refresh = useCallback(async () => {
     try {
@@ -271,6 +315,153 @@ export default function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [modal, pendingRestore, backupBusy]);
+
+  useEffect(() => {
+    if (!retryActive || retryCountdownSec <= 0) return;
+    const timer = window.setTimeout(() => {
+      setRetryCountdownSec((s) => s - 1);
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [retryActive, retryCountdownSec]);
+
+  useEffect(() => {
+    if (retryActive && retryCountdownSec === 0) {
+      setRetryActive(false);
+      setRetryMessage(
+        `Retry ${retryAttempt}/4 window reached. Click "Open Official IRCTC in Chrome" after verifying page state.`
+      );
+      setCopilotStepStatus("waitingForYou");
+    }
+  }, [retryActive, retryCountdownSec, retryAttempt]);
+
+  async function handleOpenInChrome() {
+    setCopilotLoginState("browserLaunching");
+    setCopilotStepStatus("inProgress");
+    try {
+      const status = await openIrctcInChromeNative();
+      setCopilotLoginState("loginPageDetected");
+      setCopilotStepStatus("waitingForYou");
+      setCopilotMessage(
+        status.installed
+          ? "Official IRCTC opened in your existing Chrome profile. Chrome Password Manager will handle saved credentials."
+          : "Official IRCTC opened via fallback browser."
+      );
+      await refresh();
+    } catch (err) {
+      setCopilotLoginState("browserNotAvailable");
+      setCopilotStepStatus("failed");
+      setCopilotMessage(
+        `Chrome launch unavailable: ${String(err)}. Use "Default Browser Fallback" or install Google Chrome.`
+      );
+    }
+  }
+
+  async function handlePrepareCopilotPlan(journeyId: string) {
+    if (!isTauriRuntime()) {
+      setNotice("Copilot backend plan requires the Tauri Windows desktop app.");
+      return;
+    }
+    try {
+      const plan = await prepareCopilotPlanNative(journeyId);
+      setCopilotPlan(plan);
+      setCopilotStepStatus(plan.stepStatus);
+      setCopilotChecklistDone([false, false, false, false]);
+      setNotice(
+        plan.readyForAssistedPrep
+          ? "Copilot preparation plan ready. Review fields before manual IRCTC submission."
+          : "Journey has readiness blockers to resolve before IRCTC preparation."
+      );
+    } catch (err) {
+      setNotice(`Copilot preparation failed: ${String(err)}`);
+    }
+  }
+
+  function handleStartRecoverableRetry() {
+    if (
+      copilotLoginState === "waitingForCaptcha" ||
+      copilotLoginState === "waitingForOtp" ||
+      copilotLoginState === "authenticationRequired"
+    ) {
+      setRetryActive(false);
+      setCopilotStepStatus("waitingForYou");
+      setRetryMessage(
+        "Automatic retry paused: CAPTCHA, OTP, or login requires your direct action in Chrome."
+      );
+      return;
+    }
+    if (retryAttempt >= 4) {
+      setRetryActive(false);
+      setCopilotStepStatus("failed");
+      setRetryMessage("Maximum consecutive retries (4) reached. Check your connection and reset.");
+      return;
+    }
+    const nextAttempt = retryAttempt + 1;
+    const delaySec = Math.min(30, Math.round(2.5 * Math.pow(2, retryAttempt)));
+    setRetryAttempt(nextAttempt);
+    setRetryCountdownSec(delaySec);
+    setRetryActive(true);
+    setCopilotLoginState("connectionError");
+    setCopilotStepStatus("inProgress");
+    setRetryMessage(`Recoverable network retry ${nextAttempt}/4 in ${delaySec}s…`);
+  }
+
+  function handleCancelRetries() {
+    setRetryActive(false);
+    setRetryCountdownSec(0);
+    setCopilotStepStatus("attentionRequired");
+    setRetryMessage("Retries cancelled immediately by user.");
+  }
+
+  async function handleDetectPnr() {
+    if (!pnrPasteText.trim()) {
+      setNotice("Paste visible IRCTC booking confirmation text first.");
+      return;
+    }
+    try {
+      const res = await detectBookingPnrNative(pnrPasteText);
+      setPnrDetection(res);
+      if (res.detectedPnr) {
+        setManualPnrInput(res.detectedPnr);
+      }
+      setNotice(res.message);
+    } catch (err) {
+      setNotice(`PNR detection failed: ${String(err)}`);
+    }
+  }
+
+  async function handleSavePnr(journey: Journey) {
+    if (!/^\d{10}$/.test(manualPnrInput.trim())) {
+      setNotice("Enter a valid 10-digit PNR number before saving.");
+      return;
+    }
+    try {
+      const next = await saveBookingPnrNative({
+        journeyId: journey.id,
+        pnrNumber: manualPnrInput.trim(),
+        trainNumber: journey.trainNumber,
+        journeyDate: journey.journeyDate,
+        statusNote: manualPnrNote,
+      });
+      setSnapshot(next);
+      setPnrPasteText("");
+      setPnrDetection(null);
+      setManualPnrInput("");
+      setManualPnrNote("");
+      setNotice("Saved user-confirmed PNR locally.");
+    } catch (err) {
+      setNotice(`Failed to save PNR: ${String(err)}`);
+    }
+  }
+
+  async function handleDeletePnr(id: string) {
+    try {
+      const next = await deleteBookingPnrNative(id);
+      setSnapshot(next);
+      setNotice("Removed saved PNR record.");
+    } catch (err) {
+      setNotice(`Failed to delete PNR: ${String(err)}`);
+    }
+  }
 
   async function handleCreateBackup() {
     setBackupBusy(true);
@@ -818,6 +1009,7 @@ export default function App() {
               ["overview", "◫", "Overview"],
               ["journeys", "↗", "My journeys"],
               ["automation", "⚡", "Automation"],
+              ["copilot", "◈", "Booking Copilot"],
               ["passengers", "♙", "Passengers"],
               ["readiness", "◷", "Readiness"],
             ] as const
@@ -1681,6 +1873,339 @@ export default function App() {
                 </p>
               </div>
             </>
+          )}
+
+          {tab === "copilot" && (
+            <div className="automation-wrap">
+              <section className="master-card">
+                <div>
+                  <div className="eyebrow">DESKTOP BOOKING COPILOT</div>
+                  <h3>Existing Chrome &amp; Guided Booking Preparation</h3>
+                  <p>{copilotMessage}</p>
+                </div>
+                <div className="backup-actions">
+                  <span className={`precision-badge ${copilotStepStatus === "completed" ? "confirmed" : "estimated"}`}>
+                    {copilotStepStatus === "ready"
+                      ? "Ready"
+                      : copilotStepStatus === "inProgress"
+                        ? "In Progress"
+                        : copilotStepStatus === "waitingForYou"
+                          ? "Waiting for You"
+                          : copilotStepStatus === "attentionRequired"
+                            ? "Attention Required"
+                            : copilotStepStatus === "completed"
+                              ? "Completed"
+                              : "Failed"}
+                  </span>
+                </div>
+              </section>
+
+              <section className="provider-status-card" aria-label="Chrome and browser status">
+                <div className="provider-head">
+                  <div>
+                    <b>Google Chrome Integration</b>
+                    <p className="calc-note">{snapshot.chromeStatus.detail}</p>
+                  </div>
+                  <div className="backup-actions">
+                    <button
+                      type="button"
+                      className="primary-btn"
+                      onClick={() => void handleOpenInChrome()}
+                    >
+                      Open IRCTC in Chrome
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary-btn"
+                      onClick={() => void openOfficialIrctcNowNative()}
+                    >
+                      Default Browser Fallback
+                    </button>
+                  </div>
+                </div>
+                <div className="capability-row">
+                  <span className="cap-chip">
+                    Chrome installed: {snapshot.chromeStatus.installed ? "Yes" : "No"}
+                  </span>
+                  <span className="cap-chip">
+                    Chrome running: {snapshot.chromeStatus.isRunning ? "Yes" : "No"}
+                  </span>
+                  <span className="cap-chip">
+                    Default HTTPS browser:{" "}
+                    {snapshot.chromeStatus.isDefaultHttpsBrowser ? "Chrome" : "Other / Unset"}
+                  </span>
+                  <span className="cap-chip cap-unavailable">
+                    Existing tab DOM reuse:{" "}
+                    {snapshot.chromeStatus.tabReuseSupported
+                      ? "Enabled"
+                      : "Unavailable (Extension required; no CDP debugging)"}
+                  </span>
+                </div>
+                <p className="calc-note">{snapshot.chromeStatus.passwordManagerNote}</p>
+              </section>
+
+              <section className="provider-status-card" aria-label="Login and Chrome Password Manager">
+                <div className="provider-head">
+                  <div>
+                    <b>Login &amp; Chrome Password Manager ({copilotLoginState})</b>
+                    <p className="calc-note">
+                      TatkalX opens <code>https://www.irctc.co.in/nget/train-search</code> in your
+                      existing Chrome profile so Chrome Password Manager handles saved IRCTC
+                      usernames and passwords natively. TatkalX never reads Chrome credential files
+                      or stores passwords.
+                    </p>
+                  </div>
+                </div>
+                <div className="backup-actions">
+                  <button
+                    type="button"
+                    className="secondary-btn"
+                    onClick={() => {
+                      setCopilotLoginState("credentialsAvailableInChrome");
+                      setCopilotStepStatus("waitingForYou");
+                      setCopilotMessage(
+                        "If Chrome autofill did not appear, click the IRCTC username input or verify your saved entry in chrome://password-manager/passwords."
+                      );
+                    }}
+                  >
+                    Autofill Help
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary-btn"
+                    onClick={() => {
+                      setCopilotLoginState("waitingForCaptcha");
+                      setCopilotStepStatus("waitingForYou");
+                      setCopilotMessage("Solve visible CAPTCHA and OTP inside Chrome.");
+                    }}
+                  >
+                    Waiting for CAPTCHA / OTP
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary-btn"
+                    onClick={() => {
+                      setCopilotLoginState("authenticated");
+                      setCopilotStepStatus("completed");
+                      setCopilotMessage(
+                        "Authenticated in Chrome. Review prepared journey & passenger details below."
+                      );
+                    }}
+                  >
+                    Confirm Authenticated
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary-btn"
+                    onClick={() => {
+                      setCopilotLoginState("sessionExpired");
+                      setCopilotStepStatus("attentionRequired");
+                      setCopilotMessage(
+                        "Session expired. Re-open IRCTC in Chrome and sign in with Chrome Password Manager."
+                      );
+                    }}
+                  >
+                    Session Expired
+                  </button>
+                </div>
+              </section>
+
+              <section className="provider-status-card" aria-label="Network recovery and retry controls">
+                <div className="provider-head">
+                  <div>
+                    <b>Network Recovery &amp; Bounded Retry</b>
+                    <p className="calc-note">
+                      {retryMessage}
+                      {retryActive ? ` (${retryCountdownSec}s remaining)` : ""}
+                    </p>
+                  </div>
+                  <div className="backup-actions">
+                    <button
+                      type="button"
+                      className="secondary-btn"
+                      disabled={retryActive}
+                      onClick={handleStartRecoverableRetry}
+                    >
+                      Schedule Retry ({retryAttempt}/4)
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary-btn"
+                      disabled={!retryActive}
+                      onClick={handleCancelRetries}
+                    >
+                      Cancel Retries
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary-btn"
+                      onClick={() => {
+                        setRetryAttempt(0);
+                        setRetryActive(false);
+                        setRetryCountdownSec(0);
+                        setRetryMessage("Network retry counter reset.");
+                      }}
+                    >
+                      Reset
+                    </button>
+                  </div>
+                </div>
+              </section>
+
+              <section className="provider-status-card" aria-label="Journey and passenger preparation">
+                <div className="provider-head">
+                  <div>
+                    <b>Permitted Journey &amp; Passenger Preparation</b>
+                    <p className="calc-note">
+                      {active
+                        ? `${active.trainNumber} · ${active.trainName} (${active.from} → ${active.to})`
+                        : "Select or create a journey first."}
+                    </p>
+                  </div>
+                  {active && (
+                    <button
+                      type="button"
+                      className="primary-btn"
+                      onClick={() => void handlePrepareCopilotPlan(active.id)}
+                    >
+                      Prepare Copilot Checklist
+                    </button>
+                  )}
+                </div>
+
+                {copilotPlan && (
+                  <>
+                    {copilotPlan.blockers.length > 0 && (
+                      <div className="uncertainty-banner">
+                        {copilotPlan.blockers.join(" ")}
+                      </div>
+                    )}
+                    <div className="route-stops-list">
+                      {copilotPlan.journeyFields.map((f) => (
+                        <div key={f.fieldKey} className="route-stop-row">
+                          <span>
+                            <b>{f.label}:</b> {f.valuePreview}
+                          </span>
+                          <button
+                            type="button"
+                            className="secondary-btn"
+                            onClick={() => copy(f.valuePreview)}
+                          >
+                            Copy
+                          </button>
+                        </div>
+                      ))}
+                      {copilotPlan.passengers.map((p) => (
+                        <div key={p.index} className="route-stop-row">
+                          <span>
+                            <b>P{p.index}:</b> {p.name} · {p.age} · {p.gender} · {p.berth}
+                          </span>
+                          <button
+                            type="button"
+                            className="secondary-btn"
+                            onClick={() => copy(p.name)}
+                          >
+                            Copy Name
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="checklist">
+                      {copilotPlan.finalReviewChecklist.map((item, idx) => (
+                        <label className="check-row" key={item}>
+                          <input
+                            type="checkbox"
+                            checked={Boolean(copilotChecklistDone[idx])}
+                            onChange={(e) =>
+                              setCopilotChecklistDone((prev) =>
+                                prev.map((v, k) => (k === idx ? e.target.checked : v))
+                              )
+                            }
+                          />
+                          <span className="fake-check">
+                            {copilotChecklistDone[idx] ? "✓" : ""}
+                          </span>
+                          <span>{item}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </section>
+
+              <section className="provider-status-card" aria-label="Booking confirmation and PNR">
+                <div className="provider-head">
+                  <div>
+                    <b>Booking Confirmation &amp; PNR Management</b>
+                    <p className="calc-note">
+                      Live automatic PNR status tracking is unavailable (no authorized CRIS/IRCTC
+                      API). Paste visible IRCTC confirmation text to verify a 10-digit PNR, then
+                      confirm before saving locally.
+                    </p>
+                  </div>
+                </div>
+                <div className="input-with-btn">
+                  <input
+                    value={pnrPasteText}
+                    placeholder="Paste visible IRCTC confirmation message containing PNR…"
+                    onChange={(e) => setPnrPasteText(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="secondary-btn"
+                    onClick={() => void handleDetectPnr()}
+                  >
+                    Verify Text
+                  </button>
+                </div>
+                {pnrDetection && <p className="calc-note">{pnrDetection.message}</p>}
+                {active && (
+                  <div className="pnr-save-row">
+                    <input
+                      value={manualPnrInput}
+                      placeholder="10-digit PNR"
+                      onChange={(e) =>
+                        setManualPnrInput(e.target.value.replace(/\D/g, "").slice(0, 10))
+                      }
+                    />
+                    <input
+                      value={manualPnrNote}
+                      placeholder="Optional note (e.g. Manual confirmation)"
+                      onChange={(e) => setManualPnrNote(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="primary-btn"
+                      onClick={() => void handleSavePnr(active)}
+                    >
+                      Confirm &amp; Save PNR
+                    </button>
+                  </div>
+                )}
+                {snapshot.pnrRecords.length > 0 && (
+                  <div className="backup-list">
+                    {snapshot.pnrRecords.map((rec) => (
+                      <div key={rec.id} className="backup-row">
+                        <div className="backup-meta">
+                          <b>
+                            PNR {rec.pnrNumber} · Train {rec.trainNumber} ({rec.journeyDate})
+                          </b>
+                          <span>{rec.statusNote}</span>
+                        </div>
+                        <button
+                          type="button"
+                          className="secondary-btn"
+                          onClick={() => void handleDeletePnr(rec.id)}
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            </div>
           )}
         </div>
 

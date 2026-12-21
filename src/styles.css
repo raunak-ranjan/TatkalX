@@ -125,4 +125,6 @@ button:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible{ou
 .route-stops-list{display:grid;gap:4px;margin-top:6px;max-height:170px;overflow-y:auto;padding-right:4px}
 .route-stop-row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:5px 8px;border-radius:6px;background:#111c2d;border:1px solid #22334a;font-size:11px;color:#d6e2f2}
 .route-stop-row small{font:10px 'DM Mono';color:#8da0ba;white-space:nowrap}
-@media(max-width:750px){.settings-grid,.log-filters{grid-template-columns:1fr}.passenger-edit{grid-template-columns:20px 1fr 55px 28px}}
+.pnr-save-row{display:grid;grid-template-columns:150px 1fr auto;gap:8px;align-items:center}
+.pnr-save-row input{border:1px solid #2a3950;background:#101827;color:#dbe4f2;border-radius:8px;padding:8px 10px;font-size:12px;outline:none}
+@media(max-width:750px){.settings-grid,.log-filters,.pnr-save-row{grid-template-columns:1fr}.passenger-edit{grid-template-columns:20px 1fr 55px 28px}}

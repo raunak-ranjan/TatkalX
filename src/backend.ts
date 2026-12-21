@@ -5,7 +5,10 @@ import type {
   AutomationSnapshot,
   BackupMetadata,
   BackupSummary,
+  ChromeStatus,
+  CopilotPreparationPlan,
   Journey,
+  PnrDetectionResult,
   ProviderMetadata,
   RestoreSummary,
   RouteValidationReport,
@@ -144,6 +147,16 @@ function browserFallbackSnapshot(): AutomationSnapshot {
       handler: "Browser window.open",
       detail: "Web preview mode.",
     },
+    chromeStatus: {
+      installed: false,
+      executablePath: null,
+      isRunning: false,
+      isDefaultHttpsBrowser: false,
+      tabReuseSupported: false,
+      passwordManagerNote: "Chrome detection requires the Tauri Windows desktop app.",
+      detail: "Web preview mode.",
+    },
+    pnrRecords: [],
     activityLog: [],
     paused: false,
     protectionMode: "Prototype-only localStorage (web preview — launch Tauri desktop for SQLite + DPAPI)",
@@ -372,4 +385,64 @@ export async function restoreDatabaseBackupNative(
     throw new Error("SQLite restore requires the Tauri desktop app.");
   }
   return invoke<[RestoreSummary, AutomationSnapshot]>("restore_database_backup", { fileName });
+}
+
+export async function openIrctcInChromeNative(): Promise<ChromeStatus> {
+  if (!isTauriRuntime()) {
+    window.open(OFFICIAL_IRCTC_URL, "_blank", "noopener,noreferrer");
+    return {
+      installed: false,
+      executablePath: null,
+      isRunning: false,
+      isDefaultHttpsBrowser: false,
+      tabReuseSupported: false,
+      passwordManagerNote: "Web preview opened a browser tab.",
+      detail: "Web preview mode.",
+    };
+  }
+  return invoke<ChromeStatus>("open_irctc_in_chrome");
+}
+
+export async function prepareCopilotPlanNative(
+  journeyId: string
+): Promise<CopilotPreparationPlan> {
+  if (!isTauriRuntime()) {
+    throw new Error("Copilot plan requires the Tauri desktop app.");
+  }
+  return invoke<CopilotPreparationPlan>("prepare_copilot_plan", { journeyId });
+}
+
+export async function detectBookingPnrNative(
+  confirmationText: string
+): Promise<PnrDetectionResult> {
+  if (!isTauriRuntime()) {
+    return {
+      detectedPnr: null,
+      confirmedEvidenceFound: false,
+      requiresUserConfirmation: true,
+      message: "PNR detection requires the Tauri desktop backend.",
+      liveTrackingAvailable: false,
+    };
+  }
+  return invoke<PnrDetectionResult>("detect_booking_pnr", { confirmationText });
+}
+
+export async function saveBookingPnrNative(params: {
+  journeyId: string;
+  pnrNumber: string;
+  trainNumber: string;
+  journeyDate: string;
+  statusNote: string;
+}): Promise<AutomationSnapshot> {
+  if (!isTauriRuntime()) {
+    throw new Error("Saving PNR records requires the Tauri desktop app.");
+  }
+  return invoke<AutomationSnapshot>("save_booking_pnr", params);
+}
+
+export async function deleteBookingPnrNative(id: string): Promise<AutomationSnapshot> {
+  if (!isTauriRuntime()) {
+    throw new Error("Deleting PNR records requires the Tauri desktop app.");
+  }
+  return invoke<AutomationSnapshot>("delete_booking_pnr", { id });
 }

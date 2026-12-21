@@ -1,6 +1,7 @@
 pub mod activity_log;
 pub mod browser;
 pub mod commands;
+pub mod copilot;
 pub mod journey;
 pub mod notifications;
 pub mod schedule;
@@ -122,6 +123,12 @@ pub fn run() {
             commands::create_database_backup,
             commands::list_database_backups,
             commands::restore_database_backup,
+            commands::get_chrome_status,
+            commands::open_irctc_in_chrome,
+            commands::prepare_copilot_plan,
+            commands::detect_booking_pnr,
+            commands::save_booking_pnr,
+            commands::delete_booking_pnr,
         ])
         .run(tauri::generate_context!())
         .expect("error while running TatkalX");

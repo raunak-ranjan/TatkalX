@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,18 @@ const DUPLICATE_LAUNCH_COOLDOWN: Duration = Duration::from_secs(5);
 pub struct BrowserReadiness {
     pub ready: bool,
     pub handler: Option<String>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChromeStatus {
+    pub installed: bool,
+    pub executable_path: Option<String>,
+    pub is_running: bool,
+    pub is_default_https_browser: bool,
+    pub tab_reuse_supported: bool,
+    pub password_manager_note: String,
     pub detail: String,
 }
 
@@ -257,6 +270,105 @@ fn check_windows_https_handler() -> BrowserReadiness {
     }
 }
 
+pub fn evaluate_chrome_status(
+    existing_exe: Option<&Path>,
+    is_running: bool,
+    https_readiness: &BrowserReadiness,
+) -> ChromeStatus {
+    let is_default = https_readiness
+        .handler
+        .as_deref()
+        .map(|h| h.to_ascii_lowercase().contains("chrome"))
+        .unwrap_or(false);
+
+    match existing_exe {
+        Some(path) => ChromeStatus {
+            installed: true,
+            executable_path: Some(path.to_string_lossy().to_string()),
+            is_running,
+            is_default_https_browser: is_default,
+            tab_reuse_supported: false,
+            password_manager_note: "Uses your existing default Chrome profile so Google Chrome Password Manager handles saved IRCTC credentials natively. TatkalX never reads Chrome password files.".to_string(),
+            detail: if is_running {
+                "Google Chrome is installed and running. Launching official IRCTC in your existing Chrome session.".to_string()
+            } else {
+                "Google Chrome is installed (not currently running). Launching official IRCTC in your default Chrome profile.".to_string()
+            },
+        },
+        None => ChromeStatus {
+            installed: false,
+            executable_path: None,
+            is_running: false,
+            is_default_https_browser: is_default,
+            tab_reuse_supported: false,
+            password_manager_note: "Google Chrome was not found in standard Windows locations. Install Chrome or use the default browser fallback.".to_string(),
+            detail: "Google Chrome executable not detected in standard Windows installation paths.".to_string(),
+        },
+    }
+}
+
+pub fn detect_chrome_status() -> ChromeStatus {
+    let readiness = check_windows_https_handler();
+    #[cfg(windows)]
+    {
+        let candidates = windows_chrome_candidates();
+        let found = candidates.into_iter().find(|p| p.is_file());
+        let is_running = is_windows_chrome_running();
+        evaluate_chrome_status(found.as_deref(), is_running, &readiness)
+    }
+    #[cfg(not(windows))]
+    {
+        evaluate_chrome_status(None, false, &readiness)
+    }
+}
+
+#[cfg(windows)]
+fn windows_chrome_candidates() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for env_key in ["ProgramFiles", "ProgramFiles(x86)", "LocalAppData"] {
+        if let Ok(base) = std::env::var(env_key) {
+            paths.push(
+                PathBuf::from(base)
+                    .join("Google")
+                    .join("Chrome")
+                    .join("Application")
+                    .join("chrome.exe"),
+            );
+        }
+    }
+    paths
+}
+
+#[cfg(windows)]
+fn is_windows_chrome_running() -> bool {
+    std::process::Command::new("tasklist")
+        .args(["/FI", "IMAGENAME eq chrome.exe", "/NH"])
+        .output()
+        .map(|out| {
+            let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+            text.contains("chrome.exe")
+        })
+        .unwrap_or(false)
+}
+
+/// Launches the official IRCTC train-search URL inside the user's existing
+/// Chrome installation (default profile, no remote debugging flags, no profile
+/// switching), or falls back cleanly with an explicit error if Chrome is absent.
+pub fn launch_irctc_in_existing_chrome() -> Result<ChromeStatus, BrowserError> {
+    validate_official_irctc_url(OFFICIAL_IRCTC_URL)?;
+    let status = detect_chrome_status();
+    let Some(ref exe) = status.executable_path else {
+        return Err(BrowserError::BrowserUnavailable);
+    };
+    std::process::Command::new(exe)
+        .arg(OFFICIAL_IRCTC_URL)
+        .spawn()
+        .map_err(|e| BrowserError::OpenFailed {
+            reason: format!("Failed to launch Google Chrome: {e}"),
+        })?;
+    Ok(status)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,5 +515,27 @@ mod tests {
             opener.open_official_irctc(),
             Err(BrowserError::BrowserUnavailable)
         );
+    }
+
+    #[test]
+    fn evaluates_chrome_installation_and_running_detection() {
+        let ready = BrowserReadiness {
+            ready: true,
+            handler: Some("ChromeHTML".to_string()),
+            detail: "Default HTTPS browser ready (ChromeHTML).".to_string(),
+        };
+        let exe = PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe");
+
+        let running_status = evaluate_chrome_status(Some(&exe), true, &ready);
+        assert!(running_status.installed);
+        assert!(running_status.is_running);
+        assert!(running_status.is_default_https_browser);
+        assert!(!running_status.tab_reuse_supported);
+        assert!(running_status.detail.contains("running"));
+
+        let missing_status = evaluate_chrome_status(None, false, &ready);
+        assert!(!missing_status.installed);
+        assert!(!missing_status.is_running);
+        assert!(missing_status.executable_path.is_none());
     }
 }

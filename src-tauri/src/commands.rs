@@ -6,8 +6,15 @@ use tauri::menu::MenuItem;
 use tauri::{AppHandle, Emitter, Manager, State, Wry};
 use tauri_plugin_autostart::ManagerExt;
 
-use crate::activity_log::ActivityEntry;
-use crate::browser::{BrowserReadiness, UrlOpener};
+use crate::activity_log::{ActivityEntry, ActivityLevel};
+use crate::browser::{
+    detect_chrome_status, launch_irctc_in_existing_chrome, BrowserReadiness, ChromeStatus,
+    UrlOpener,
+};
+use crate::copilot::{
+    build_copilot_preparation_plan, build_pnr_record, detect_visible_pnr_from_confirmation_text,
+    CopilotPreparationPlan, PnrDetectionResult, PnrRecord,
+};
 use crate::journey::{
     evaluate_journey_readiness, validate_journey, validate_journey_against_route, Journey,
     JourneyReadinessReport, RouteValidationReport, RouteValidationStatus,
@@ -51,7 +58,9 @@ pub struct AutomationSnapshot {
     pub jobs: Vec<ScheduleJob>,
     pub readiness_reports: Vec<JourneyReadinessReport>,
     pub browser_readiness: BrowserReadiness,
+    pub chrome_status: ChromeStatus,
     pub provider_metadata: ProviderMetadata,
+    pub pnr_records: Vec<PnrRecord>,
     pub activity_log: Vec<ActivityEntry>,
     pub paused: bool,
     pub protection_mode: String,
@@ -73,7 +82,12 @@ fn build_snapshot(app: &AppHandle, state: &AppState) -> Result<AutomationSnapsho
     let paused = state.scheduler.is_paused().map_err(|e| e.to_string())?;
     let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
     let browser_readiness = state.opener.check_readiness();
+    let chrome_status = detect_chrome_status();
     let provider_metadata = state.train_provider.metadata();
+    let pnr_records = state
+        .storage
+        .list_pnr_records()
+        .map_err(|e| e.to_string())?;
     let notifications_enabled = state
         .storage
         .get_bool_setting(SETTING_NOTIFICATIONS_ENABLED, true)
@@ -92,7 +106,9 @@ fn build_snapshot(app: &AppHandle, state: &AppState) -> Result<AutomationSnapsho
         jobs,
         readiness_reports,
         browser_readiness,
+        chrome_status,
         provider_metadata,
+        pnr_records,
         activity_log,
         paused,
         protection_mode: protection_mode_label().to_string(),
@@ -372,6 +388,113 @@ pub fn hide_main_window(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub fn quit_app(app: AppHandle) {
     app.exit(0);
+}
+
+#[tauri::command]
+pub fn get_chrome_status() -> ChromeStatus {
+    detect_chrome_status()
+}
+
+#[tauri::command]
+pub fn open_irctc_in_chrome(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ChromeStatus, String> {
+    let now = ist_now();
+    match launch_irctc_in_existing_chrome() {
+        Ok(status) => {
+            let _ = state.storage.insert_activity(&ActivityEntry {
+                id: uuid::Uuid::new_v4().to_string(),
+                timestamp_ist: now.to_rfc3339(),
+                timestamp_ms: now.timestamp_millis(),
+                journey_id: None,
+                job_id: None,
+                level: ActivityLevel::Success,
+                action: "copilot_chrome_launched".into(),
+                state_transition: None,
+                success: true,
+                message:
+                    "Opened official IRCTC train-search page in existing Google Chrome profile."
+                        .into(),
+            });
+            let _ = app.emit("tatkalx:automation-updated", ());
+            Ok(status)
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            let _ = state.storage.insert_activity(&ActivityEntry {
+                id: uuid::Uuid::new_v4().to_string(),
+                timestamp_ist: now.to_rfc3339(),
+                timestamp_ms: now.timestamp_millis(),
+                journey_id: None,
+                job_id: None,
+                level: ActivityLevel::Warning,
+                action: "copilot_chrome_launch_failed".into(),
+                state_transition: None,
+                success: false,
+                message: format!("Chrome launch unavailable: {msg}"),
+            });
+            let _ = app.emit("tatkalx:automation-updated", ());
+            Err(msg)
+        }
+    }
+}
+
+#[tauri::command]
+pub fn prepare_copilot_plan(
+    state: State<'_, AppState>,
+    journey_id: String,
+) -> Result<CopilotPreparationPlan, String> {
+    let journeys = state.storage.list_journeys().map_err(|e| e.to_string())?;
+    let journey = journeys
+        .into_iter()
+        .find(|j| j.id == journey_id)
+        .ok_or_else(|| "Selected journey not found.".to_string())?;
+    Ok(build_copilot_preparation_plan(&journey))
+}
+
+#[tauri::command]
+pub fn detect_booking_pnr(confirmation_text: String) -> PnrDetectionResult {
+    detect_visible_pnr_from_confirmation_text(&confirmation_text)
+}
+
+#[tauri::command]
+pub fn save_booking_pnr(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    journey_id: String,
+    pnr_number: String,
+    train_number: String,
+    journey_date: String,
+    status_note: String,
+) -> Result<AutomationSnapshot, String> {
+    let record = build_pnr_record(
+        &journey_id,
+        &pnr_number,
+        &train_number,
+        &journey_date,
+        &status_note,
+    )?;
+    state
+        .storage
+        .save_pnr_record(&record)
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("tatkalx:automation-updated", ());
+    build_snapshot(&app, &state)
+}
+
+#[tauri::command]
+pub fn delete_booking_pnr(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<AutomationSnapshot, String> {
+    state
+        .storage
+        .delete_pnr_record(&id)
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("tatkalx:automation-updated", ());
+    build_snapshot(&app, &state)
 }
 
 fn app_backups_dir(app: &AppHandle) -> Result<PathBuf, String> {
