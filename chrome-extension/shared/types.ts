@@ -45,6 +45,7 @@ export interface JourneyPrepPayload {
   toStation: string;
   journeyDate: string;
   travelClass: string;
+  quota?: string;
 }
 
 export interface PassengerPrepItem {

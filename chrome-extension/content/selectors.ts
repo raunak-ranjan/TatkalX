@@ -13,7 +13,11 @@ export const IRCTC_SELECTORS = {
   fromInput: "p-autocomplete[formcontrolname='origin'] input, input[aria-label*='From'], input[placeholder*='From']",
   toInput: "p-autocomplete[formcontrolname='destination'] input, input[aria-label*='To'], input[placeholder*='To']",
   journeyDateInput: "p-calendar[formcontrolname='journeyDate'] input, input[placeholder*='DD/MM/YYYY']",
-  travelClassSelect: "p-dropdown[formcontrolname='journeyClass'], select[formcontrolname='journeyClass']",
+  travelClassDropdown: "p-dropdown[formcontrolname='journeyClass'], #journeyClass, select[formcontrolname='journeyClass']",
+  quotaDropdown: "p-dropdown[formcontrolname='journeyQuota'], #journeyQuota, select[formcontrolname='journeyQuota']",
+  dropdownTrigger: ".p-dropdown-trigger, .ui-dropdown-trigger, [role='combobox'], .p-dropdown, .ui-dropdown",
+  dropdownLabel: ".p-dropdown-label, .ui-dropdown-label, [role='combobox']",
+  dropdownOption: ".p-dropdown-panel .p-dropdown-item, .ui-dropdown-panel .ui-dropdown-item, [role='listbox'] [role='option'], li[role='option'], .p-dropdown-item, .ui-dropdown-item",
 
   // Passenger details form controls (up to 4 passengers)
   passengerRows: "app-passenger, .passenger-row, [data-tatkalx-passenger-row]",

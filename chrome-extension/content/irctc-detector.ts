@@ -1,6 +1,6 @@
 import { formatIstTimestamp, isOfficialIrctcUrl, type BridgeEventType } from "../shared/types.js";
 import { detectVisibleConfirmation } from "./confirmation-detector.js";
-import { fillAndVerifyJourneyFields } from "./journey-assistant.js";
+import { fillAndVerifyJourneyFieldsAsync } from "./journey-assistant.js";
 import { detectIrctcPageState } from "./page-state.js";
 import { fillAndVerifyPassengerFields } from "./passenger-assistant.js";
 
@@ -59,9 +59,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
 
   if (msg?.type === "FILL_JOURNEY" && msg.payload) {
-    const results = fillAndVerifyJourneyFields(document, msg.payload);
-    sendResponse({ ok: true, fieldResults: results });
-    return false;
+    void fillAndVerifyJourneyFieldsAsync(document, msg.payload).then((results) => {
+      sendResponse({ ok: true, fieldResults: results });
+    });
+    return true;
   }
 
   if (msg?.type === "FILL_PASSENGERS" && msg.payload) {

@@ -71,6 +71,7 @@ pub struct JourneyPrepPayload {
     pub to_station: String,
     pub journey_date: String,
     pub travel_class: String,
+    pub quota: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

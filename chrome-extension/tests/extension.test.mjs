@@ -173,4 +173,130 @@ test("content detector bundle enforces official IRCTC origin, page states, max 4
   );
   assert.equal(confirmed.confirmed, true);
   assert.equal(confirmed.pnrNumber, "4123456789");
+
+  // PrimeNG <p-dropdown> helper for Class and Quota
+  function makeMockPrimeDropdown(initialLabel, optionSpecs, { stickyLabel = false } = {}) {
+    const labelEl = { innerText: initialLabel, textContent: initialLabel };
+    let open = false;
+    const optionEls = optionSpecs.map((spec) => ({
+      innerText: spec.text,
+      textContent: spec.text,
+      className: spec.disabled ? "p-dropdown-item p-disabled" : "p-dropdown-item",
+      getAttribute(attr) {
+        return attr === "aria-disabled" && spec.disabled ? "true" : null;
+      },
+      click() {
+        if (!stickyLabel && !spec.disabled) {
+          labelEl.innerText = spec.text;
+          labelEl.textContent = spec.text;
+        }
+      },
+    }));
+    const triggerEl = {
+      click() {
+        open = !open;
+      },
+    };
+    return {
+      labelEl,
+      querySelector(sel) {
+        if (sel.includes("dropdown-trigger")) return triggerEl;
+        if (sel.includes("dropdown-label")) return labelEl;
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel.includes("dropdown-item") && open) return optionEls;
+        return [];
+      },
+    };
+  }
+
+  // Successful selection across all supported classes and TATKAL quota
+  const classOptions = [
+    { text: "AC First Class (1A)" },
+    { text: "AC 2 Tier (2A)" },
+    { text: "AC 3 Tier (3A)" },
+    { text: "AC 3 Economy (3E)" },
+    { text: "AC Chair car (CC)" },
+    { text: "Sleeper (SL)" },
+    { text: "First Class (FC)" },
+    { text: "Second Sitting (2S)" },
+  ];
+  const quotaOptions = [
+    { text: "GENERAL" },
+    { text: "LADIES" },
+    { text: "PREMIUM TATKAL" },
+    { text: "TATKAL" },
+  ];
+
+  for (const cls of ["1A", "2A", "3A", "3E", "CC", "SL", "FC", "2S"]) {
+    const classDd = makeMockPrimeDropdown("All Classes", classOptions);
+    const quotaDd = makeMockPrimeDropdown("GENERAL", quotaOptions);
+    const docWithDropdowns = makeMockDoc({
+      selectors: {
+        origin: makeMockInput(),
+        destination: makeMockInput(),
+        journeyDate: makeMockInput(),
+        journeyClass: classDd,
+        journeyQuota: quotaDd,
+      },
+    });
+    const res = mod.fillAndVerifyJourneyFields(docWithDropdowns, {
+      journeyId: "j-dd",
+      fromStation: "HWH",
+      toStation: "NDLS",
+      journeyDate: "25/12/2026",
+      travelClass: cls,
+      quota: "TATKAL",
+    });
+    assert.equal(res.find((r) => r.field === "travelClass")?.matched, true, `Class ${cls} failed`);
+    assert.equal(res.find((r) => r.field === "quota")?.matched, true, "TATKAL quota failed");
+    assert.equal(quotaDd.labelEl.innerText, "TATKAL");
+  }
+
+  // Unavailable TATKAL option must NOT silently select GENERAL
+  const noTatkalQuotaDd = makeMockPrimeDropdown("GENERAL", [{ text: "GENERAL" }, { text: "LADIES" }]);
+  const missingQuotaDoc = makeMockDoc({
+    selectors: {
+      origin: makeMockInput(),
+      destination: makeMockInput(),
+      journeyDate: makeMockInput(),
+      journeyClass: makeMockPrimeDropdown("All Classes", classOptions),
+      journeyQuota: noTatkalQuotaDd,
+    },
+  });
+  const missingQuotaRes = mod.fillAndVerifyJourneyFields(missingQuotaDoc, {
+    journeyId: "j-no-tq",
+    fromStation: "HWH",
+    toStation: "NDLS",
+    journeyDate: "25/12/2026",
+    travelClass: "3A",
+    quota: "TATKAL",
+  });
+  assert.equal(missingQuotaRes.find((r) => r.field === "quota")?.matched, false);
+  assert.equal(noTatkalQuotaDd.labelEl.innerText, "GENERAL");
+
+  // Verification failure when visible label fails to update
+  const stickyClassDd = makeMockPrimeDropdown("All Classes", classOptions, { stickyLabel: true });
+  const stickyDoc = makeMockDoc({
+    selectors: {
+      origin: makeMockInput(),
+      destination: makeMockInput(),
+      journeyDate: makeMockInput(),
+      journeyClass: stickyClassDd,
+      journeyQuota: makeMockPrimeDropdown("GENERAL", [{ text: "TATKAL", disabled: true }]),
+    },
+  });
+  const stickyRes = mod.fillAndVerifyJourneyFields(stickyDoc, {
+    journeyId: "j-sticky",
+    fromStation: "HWH",
+    toStation: "NDLS",
+    journeyDate: "25/12/2026",
+    travelClass: "3A",
+    quota: "TATKAL",
+  });
+  assert.equal(stickyRes.find((r) => r.field === "travelClass")?.matched, false);
+  assert.match(stickyRes.find((r) => r.field === "travelClass")?.reason ?? "", /did not match/);
+  assert.equal(stickyRes.find((r) => r.field === "quota")?.matched, false);
+  assert.match(stickyRes.find((r) => r.field === "quota")?.reason ?? "", /disabled/);
 });

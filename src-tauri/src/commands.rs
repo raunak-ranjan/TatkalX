@@ -596,6 +596,7 @@ pub fn queue_bridge_journey_prep(
                 .unwrap_or_else(|_| "3A".into())
                 .trim_matches('"')
                 .to_string(),
+            quota: Some("TATKAL".into()),
         }),
         passenger_prep: None,
     };
