@@ -655,4 +655,80 @@ mod tests {
             Some(BridgeCommandStatus::Expired)
         );
     }
+
+    #[test]
+    fn diagnostics_isolate_journey_and_passenger_commands_by_command_id() {
+        let storage = Storage::open_in_memory().expect("db");
+
+        // 1. Run a PreparePassengers command that partially fails
+        let pax_cmd = PendingBridgeCommand {
+            command_id: "cmd-pax-1".into(),
+            command_type: "PreparePassengers".into(),
+            journey_prep: None,
+            passenger_prep: Some(PassengerPrepPayload {
+                journey_id: "j-iso-1".into(),
+                passengers: vec![PassengerPrepItem {
+                    name: "Aarav".into(),
+                    age: 28,
+                    gender: "Male".into(),
+                    berth: "Lower".into(),
+                }],
+            }),
+        };
+        storage
+            .enqueue_bridge_command(&pax_cmd)
+            .expect("enqueue pax");
+        let hb1 = br#"{"requestId":"h1","timestampIst":"2026-12-22T10:15:00+05:30","eventType":"Heartbeat","pageState":"PassengerDetailsPage"}"#;
+        assert_eq!(
+            handle_bridge_message(&storage, hb1)
+                .pending_command
+                .unwrap()
+                .command_id,
+            "cmd-pax-1"
+        );
+        let pax_res = br#"{"requestId":"p1","timestampIst":"2026-12-22T10:15:01+05:30","eventType":"CommandResult","pageState":"PassengerDetailsPage","commandId":"cmd-pax-1","commandStatus":"partiallySucceeded","summary":"Passenger check","fieldResults":[{"field":"passenger[0].name","matched":false,"reason":"Name input not found."},{"field":"passenger[0].age","matched":true}]}"#;
+        assert!(handle_bridge_message(&storage, pax_res).ok);
+        assert_eq!(storage.get_bridge_state().unwrap().field_results.len(), 2);
+
+        // 2. Queue a new PrepareJourney command: stale passenger diagnostics MUST NOT appear
+        let j_cmd = PendingBridgeCommand {
+            command_id: "cmd-jrn-2".into(),
+            command_type: "PrepareJourney".into(),
+            journey_prep: Some(JourneyPrepPayload {
+                journey_id: "j-iso-1".into(),
+                from_station: "HWH".into(),
+                to_station: "NDLS".into(),
+                journey_date: "2026-12-25".into(),
+                travel_class: "3A".into(),
+                quota: Some("TATKAL".into()),
+            }),
+            passenger_prep: None,
+        };
+        storage
+            .enqueue_bridge_command(&j_cmd)
+            .expect("enqueue journey");
+
+        let queued_state = storage.get_bridge_state().unwrap();
+        assert_eq!(queued_state.last_command_id.as_deref(), Some("cmd-jrn-2"));
+        assert_eq!(
+            queued_state.last_command_type.as_deref(),
+            Some("PrepareJourney")
+        );
+        assert_eq!(
+            queued_state.last_command_status,
+            Some(BridgeCommandStatus::Queued)
+        );
+        assert!(
+            queued_state.field_results.is_empty(),
+            "New PrepareJourney command must not show stale passenger field results"
+        );
+
+        // 3. Delayed result for cmd-pax-1 or mismatched passenger field under cmd-jrn-2 cannot pollute PrepareJourney
+        let mismatch = br#"{"requestId":"m1","timestampIst":"2026-12-22T10:15:03+05:30","eventType":"CommandResult","pageState":"JourneySearchPage","commandId":"cmd-jrn-2","commandStatus":"succeeded","summary":"Journey prepared","fieldResults":[{"field":"fromStation","matched":true},{"field":"passenger[0].name","matched":false}]}"#;
+        assert!(handle_bridge_message(&storage, mismatch).ok);
+        let final_state = storage.get_bridge_state().unwrap();
+        assert_eq!(final_state.last_command_id.as_deref(), Some("cmd-jrn-2"));
+        assert_eq!(final_state.field_results.len(), 1);
+        assert_eq!(final_state.field_results[0].field, "fromStation");
+    }
 }

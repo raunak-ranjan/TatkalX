@@ -318,6 +318,24 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (
+      tab !== "copilot" ||
+      (!snapshot.bridgeState.hostRegistered && snapshot.bridgeState.pendingCommandCount === 0)
+    ) {
+      return;
+    }
+    const poll = window.setInterval(() => {
+      void refresh();
+    }, 1500);
+    return () => window.clearInterval(poll);
+  }, [
+    tab,
+    snapshot.bridgeState.hostRegistered,
+    snapshot.bridgeState.pendingCommandCount,
+    refresh,
+  ]);
+
+  useEffect(() => {
     if (notice) {
       const t = window.setTimeout(() => setNotice(""), 3200);
       return () => clearTimeout(t);

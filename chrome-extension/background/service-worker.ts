@@ -11,7 +11,30 @@ import {
 
 const bridge = new NativeMessagingBridge();
 const COMMAND_EXEC_TIMEOUT_MS = 10_000;
+const HEARTBEAT_INTERVAL_MS = 2_000;
 const executedCommandIds = new Set<string>();
+let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+
+function ensureHeartbeat(): void {
+  if (heartbeatTimer !== null) return;
+  heartbeatTimer = setInterval(() => {
+    if (bridge.getStatus().status !== "connected") return;
+    bridge.send({
+      requestId: crypto.randomUUID(),
+      timestampIst: formatIstTimestamp(),
+      eventType: "Heartbeat",
+      pageState: "UnknownPage",
+      summary: "Extension bridge heartbeat",
+    });
+  }, HEARTBEAT_INTERVAL_MS);
+}
+
+function stopHeartbeat(): void {
+  if (heartbeatTimer !== null) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+}
 
 interface StoredBridgeSummary {
   desktopStatus: string;
@@ -226,6 +249,11 @@ async function executePendingCommand(cmd: NonNullable<NativeHostResponse["pendin
 }
 
 bridge.onStatusChange((status, err) => {
+  if (status === "connected") {
+    ensureHeartbeat();
+  } else if (status === "disconnected" || status === "error") {
+    stopHeartbeat();
+  }
   void saveSummary({
     desktopStatus: status,
     lastError: err ?? "",
@@ -270,6 +298,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.type === "POPUP_CONNECT") {
     const ok = bridge.connect();
     if (ok) {
+      ensureHeartbeat();
       bridge.send({
         requestId: crypto.randomUUID(),
         timestampIst: formatIstTimestamp(),
@@ -283,6 +312,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
 
   if (msg?.type === "POPUP_DISCONNECT") {
+    stopHeartbeat();
     bridge.send({
       requestId: crypto.randomUUID(),
       timestampIst: formatIstTimestamp(),

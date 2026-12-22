@@ -1326,19 +1326,21 @@ impl Storage {
 
         let latest_cmd = conn
             .query_row(
-                "SELECT command_id, command_type, status, result_summary
-                 FROM bridge_command_queue ORDER BY created_at_ms DESC LIMIT 1",
+                "SELECT command_id, command_type, status, result_summary, field_results_json
+                 FROM bridge_command_queue ORDER BY created_at_ms DESC, rowid DESC LIMIT 1",
                 [],
                 |r| {
                     let cid: String = r.get(0)?;
                     let ctype: String = r.get(1)?;
                     let status_raw: String = r.get(2)?;
                     let summary: Option<String> = r.get(3)?;
+                    let fields_json: String = r.get(4)?;
                     Ok((
                         cid,
                         ctype,
                         BridgeCommandStatus::from_db(&status_raw),
                         summary,
+                        fields_json,
                     ))
                 },
             )
@@ -1347,7 +1349,7 @@ impl Storage {
         let row_opt = conn
             .query_row(
                 "SELECT connected, page_state, last_event_type, last_event_ist, last_successful_sync_ist,
-                        last_summary, detected_pnr, field_results_json, last_command_id, last_command_status, last_command_summary
+                        last_summary, detected_pnr, last_command_id, last_command_status, last_command_summary
                  FROM bridge_state WHERE id = 1",
                 [],
                 |r| {
@@ -1358,10 +1360,9 @@ impl Storage {
                     let last_successful_sync_ist: Option<String> = r.get(4)?;
                     let last_summary: Option<String> = r.get(5)?;
                     let detected_pnr: Option<String> = r.get(6)?;
-                    let fields_json: String = r.get(7)?;
-                    let state_cmd_id: Option<String> = r.get(8)?;
-                    let state_cmd_status: Option<String> = r.get(9)?;
-                    let state_cmd_summary: Option<String> = r.get(10)?;
+                    let state_cmd_id: Option<String> = r.get(7)?;
+                    let state_cmd_status: Option<String> = r.get(8)?;
+                    let state_cmd_summary: Option<String> = r.get(9)?;
                     Ok((
                         connected,
                         page_state,
@@ -1370,7 +1371,6 @@ impl Storage {
                         last_successful_sync_ist,
                         last_summary,
                         detected_pnr,
-                        fields_json,
                         state_cmd_id,
                         state_cmd_status,
                         state_cmd_summary,
@@ -1379,10 +1379,13 @@ impl Storage {
             )
             .optional()?;
 
-        let (cmd_id, cmd_type, cmd_status, cmd_summary) = match latest_cmd {
-            Some((id, ctype, st, sum)) => (Some(id), Some(ctype), Some(st), sum),
-            None => (None, None, None, None),
+        let (cmd_id, cmd_type, cmd_status, cmd_summary, cmd_fields_json) = match latest_cmd {
+            Some((id, ctype, st, sum, fjson)) => (Some(id), Some(ctype), Some(st), sum, fjson),
+            None => (None, None, None, None, "[]".to_string()),
         };
+
+        let scoped_field_results: Vec<FieldVerificationResult> =
+            serde_json::from_str(&cmd_fields_json).unwrap_or_default();
 
         match row_opt {
             Some((
@@ -1393,37 +1396,33 @@ impl Storage {
                 last_successful_sync_ist,
                 last_summary,
                 detected_pnr,
-                fields_json,
                 state_cmd_id,
                 state_cmd_status,
                 state_cmd_summary,
-            )) => {
-                let field_results: Vec<FieldVerificationResult> =
-                    serde_json::from_str(&fields_json).unwrap_or_default();
-                Ok(NativeBridgeState {
-                    connected,
-                    host_registered: false,
-                    registered_extension_id: None,
-                    page_state,
-                    last_event_type,
-                    last_event_ist,
-                    last_successful_sync_ist,
-                    last_summary,
-                    detected_pnr,
-                    field_results,
-                    pending_command_count: pending_count,
-                    last_command_id: cmd_id.or(state_cmd_id),
-                    last_command_type: cmd_type,
-                    last_command_status: cmd_status.or_else(|| {
-                        state_cmd_status
-                            .as_deref()
-                            .map(BridgeCommandStatus::from_db)
-                    }),
-                    last_command_summary: cmd_summary.or(state_cmd_summary),
-                })
-            }
+            )) => Ok(NativeBridgeState {
+                connected,
+                host_registered: false,
+                registered_extension_id: None,
+                page_state,
+                last_event_type,
+                last_event_ist,
+                last_successful_sync_ist,
+                last_summary,
+                detected_pnr,
+                field_results: scoped_field_results,
+                pending_command_count: pending_count,
+                last_command_id: cmd_id.or(state_cmd_id),
+                last_command_type: cmd_type,
+                last_command_status: cmd_status.or_else(|| {
+                    state_cmd_status
+                        .as_deref()
+                        .map(BridgeCommandStatus::from_db)
+                }),
+                last_command_summary: cmd_summary.or(state_cmd_summary),
+            }),
             None => Ok(NativeBridgeState {
                 page_state: "UnknownPage".to_string(),
+                field_results: scoped_field_results,
                 pending_command_count: pending_count,
                 last_command_id: cmd_id,
                 last_command_type: cmd_type,
@@ -1479,6 +1478,17 @@ impl Storage {
                 now.to_rfc3339()
             ],
         )?;
+        // Clear any stale field diagnostics from prior commands immediately when queuing.
+        conn.execute(
+            "UPDATE bridge_state
+             SET field_results_json = '[]',
+                 last_command_id = ?1,
+                 last_command_type = ?2,
+                 last_command_status = 'queued',
+                 last_command_summary = 'Queued in TatkalX; waiting for Chrome extension pickup.'
+             WHERE id = 1",
+            params![cmd.command_id, cmd.command_type],
+        )?;
         Ok(())
     }
 
@@ -1521,8 +1531,30 @@ impl Storage {
         field_results: &[FieldVerificationResult],
         updated_at_ist: &str,
     ) -> Result<(), StorageError> {
-        let fields_json = serde_json::to_string(field_results)?;
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let cmd_type: Option<String> = conn
+            .query_row(
+                "SELECT command_type FROM bridge_command_queue WHERE command_id = ?1",
+                params![command_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        let filtered: Vec<FieldVerificationResult> = match cmd_type.as_deref() {
+            Some("PrepareJourney") => field_results
+                .iter()
+                .filter(|f| !f.field.starts_with("passenger"))
+                .cloned()
+                .collect(),
+            Some("PreparePassengers") => field_results
+                .iter()
+                .filter(|f| f.field.starts_with("passenger"))
+                .cloned()
+                .collect(),
+            _ => field_results.to_vec(),
+        };
+
+        let fields_json = serde_json::to_string(&filtered)?;
         conn.execute(
             "UPDATE bridge_command_queue
              SET status = ?2,
