@@ -31,7 +31,18 @@ export type BridgeEventType =
   | "BookingConfirmationDetected"
   | "PNRDetected"
   | "ExtensionDisconnected"
-  | "Heartbeat";
+  | "Heartbeat"
+  | "CommandAck"
+  | "CommandResult";
+
+export type BridgeCommandStatus =
+  | "queued"
+  | "delivered"
+  | "executing"
+  | "succeeded"
+  | "partiallySucceeded"
+  | "failed"
+  | "expired";
 
 export type DesktopCommandType =
   | "GetState"
@@ -71,6 +82,8 @@ export interface ExtensionBridgeMessage {
   timestampIst: string;
   eventType: BridgeEventType;
   pageState: IrctcPageState;
+  commandId?: string;
+  commandStatus?: BridgeCommandStatus;
   pnrNumber?: string;
   summary?: string;
   fieldResults?: FieldVerificationResult[];

@@ -197,10 +197,15 @@ export default function App() {
       pageState: "UnknownPage",
       lastEventType: null,
       lastEventIst: null,
+      lastSuccessfulSyncIst: null,
       lastSummary: null,
       detectedPnr: null,
       fieldResults: [],
       pendingCommandCount: 0,
+      lastCommandId: null,
+      lastCommandType: null,
+      lastCommandStatus: null,
+      lastCommandSummary: null,
     },
     pnrRecords: [],
     activityLog: [],
@@ -2022,20 +2027,50 @@ export default function App() {
                 )}
                 <div className="capability-row">
                   <span className="cap-chip">
-                    Host registered: {snapshot.bridgeState.hostRegistered ? "Yes" : "No"}
+                    Native host: {snapshot.bridgeState.hostRegistered ? "Registered" : "Not Registered"}
                   </span>
                   <span className="cap-chip">
-                    IRCTC page state: {snapshot.bridgeState.pageState}
+                    Extension: {snapshot.bridgeState.connected ? "Connected" : "Disconnected"}
                   </span>
                   <span className="cap-chip">
-                    Last event: {snapshot.bridgeState.lastEventType ?? "None"}
+                    IRCTC page: {snapshot.bridgeState.pageState}
                   </span>
                   <span className="cap-chip">
-                    Queued commands: {snapshot.bridgeState.pendingCommandCount}
+                    Last sync:{" "}
+                    {snapshot.bridgeState.lastSuccessfulSyncIst
+                      ? fmtIstIso(snapshot.bridgeState.lastSuccessfulSyncIst)
+                      : "Never"}
                   </span>
                 </div>
-                {snapshot.bridgeState.lastSummary && (
-                  <p className="calc-note">{snapshot.bridgeState.lastSummary}</p>
+                <div className="capability-row">
+                  <span className="cap-chip">
+                    Last command ID:{" "}
+                    {snapshot.bridgeState.lastCommandId
+                      ? `${snapshot.bridgeState.lastCommandId.slice(0, 8)}… (${snapshot.bridgeState.lastCommandType ?? "Prep"})`
+                      : "None"}
+                  </span>
+                  <span
+                    className={`precision-badge ${
+                      snapshot.bridgeState.lastCommandStatus === "succeeded"
+                        ? "confirmed"
+                        : "estimated"
+                    }`}
+                  >
+                    Result: {snapshot.bridgeState.lastCommandStatus ?? "idle"}
+                  </span>
+                  <span className="cap-chip">
+                    Prepared:{" "}
+                    {snapshot.bridgeState.fieldResults.filter((f) => f.matched).length}/
+                    {snapshot.bridgeState.fieldResults.length}
+                  </span>
+                  <span className="cap-chip">
+                    Active queue: {snapshot.bridgeState.pendingCommandCount}
+                  </span>
+                </div>
+                {(snapshot.bridgeState.lastCommandSummary || snapshot.bridgeState.lastSummary) && (
+                  <p className="calc-note">
+                    {snapshot.bridgeState.lastCommandSummary ?? snapshot.bridgeState.lastSummary}
+                  </p>
                 )}
                 {snapshot.bridgeState.fieldResults.length > 0 && (
                   <div className="route-stops-list" aria-label="Bridge field verification results">

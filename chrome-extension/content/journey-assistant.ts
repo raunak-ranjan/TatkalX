@@ -60,6 +60,15 @@ export function matchesQuotaOption(optionText: string, expectedQuota: string): b
   return upper === target || upper.includes(`(${target})`);
 }
 
+function findDropdownTrigger(container: Element): HTMLElement | null {
+  return (
+    (container.querySelector?.(".p-dropdown-trigger, .ui-dropdown-trigger") as HTMLElement | null) ??
+    (container.querySelector?.("[role='combobox']") as HTMLElement | null) ??
+    (container.querySelector?.(".p-dropdown, .ui-dropdown") as HTMLElement | null) ??
+    (container as HTMLElement)
+  );
+}
+
 function findDropdownOptions(doc: Document, container: Element): Element[] {
   const scoped = Array.from(container.querySelectorAll?.(IRCTC_SELECTORS.dropdownOption) ?? []);
   if (scoped.length > 0) return scoped;
@@ -121,10 +130,8 @@ function selectDropdownCore(
 
   // PrimeNG <p-dropdown> interaction
   if (!skipTriggerClick) {
-    const trigger =
-      (container.querySelector?.(IRCTC_SELECTORS.dropdownTrigger) as HTMLElement | null) ??
-      (container as HTMLElement);
-    if (typeof trigger.click !== "function") {
+    const trigger = findDropdownTrigger(container);
+    if (!trigger || typeof trigger.click !== "function") {
       return {
         field,
         matched: false,
@@ -290,6 +297,13 @@ export function fillAndVerifyJourneyFields(
   return results;
 }
 
+async function waitForDropdownOptions(doc: Document, container: Element): Promise<void> {
+  for (let i = 0; i < 20; i++) {
+    if (findDropdownOptions(doc, container).length > 0) return;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+}
+
 /**
  * Async variant for live Angular/PrimeNG pages where clicking a `<p-dropdown>`
  * renders its option overlay on the next microtask/animation frame.
@@ -309,13 +323,11 @@ export async function fillAndVerifyJourneyFieldsAsync(
     });
   } else {
     const classContainer = doc.querySelector(IRCTC_SELECTORS.travelClassDropdown);
-    const trigger = classContainer?.querySelector?.(
-      IRCTC_SELECTORS.dropdownTrigger
-    ) as HTMLElement | null;
+    const trigger = classContainer ? findDropdownTrigger(classContainer) : null;
     const opened = Boolean(trigger && typeof trigger.click === "function");
-    if (opened) {
+    if (opened && classContainer) {
       trigger!.click();
-      await new Promise((r) => setTimeout(r, 60));
+      await waitForDropdownOptions(doc, classContainer);
     }
     results.push(
       selectDropdownCore(
@@ -332,13 +344,11 @@ export async function fillAndVerifyJourneyFieldsAsync(
 
   const targetQuota = (payload.quota ?? "TATKAL").trim().toUpperCase();
   const quotaContainer = doc.querySelector(IRCTC_SELECTORS.quotaDropdown);
-  const quotaTrigger = quotaContainer?.querySelector?.(
-    IRCTC_SELECTORS.dropdownTrigger
-  ) as HTMLElement | null;
+  const quotaTrigger = quotaContainer ? findDropdownTrigger(quotaContainer) : null;
   const quotaOpened = Boolean(quotaTrigger && typeof quotaTrigger.click === "function");
-  if (quotaOpened) {
+  if (quotaOpened && quotaContainer) {
     quotaTrigger!.click();
-    await new Promise((r) => setTimeout(r, 60));
+    await waitForDropdownOptions(doc, quotaContainer);
   }
   results.push(
     selectDropdownCore(

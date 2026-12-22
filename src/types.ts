@@ -365,6 +365,15 @@ export type FieldVerificationResult = {
   reason?: string | null;
 };
 
+export type BridgeCommandStatus =
+  | "queued"
+  | "delivered"
+  | "executing"
+  | "succeeded"
+  | "partiallySucceeded"
+  | "failed"
+  | "expired";
+
 export type NativeBridgeState = {
   connected: boolean;
   hostRegistered: boolean;
@@ -372,10 +381,15 @@ export type NativeBridgeState = {
   pageState: string;
   lastEventType?: string | null;
   lastEventIst?: string | null;
+  lastSuccessfulSyncIst?: string | null;
   lastSummary?: string | null;
   detectedPnr?: string | null;
   fieldResults: FieldVerificationResult[];
   pendingCommandCount: number;
+  lastCommandId?: string | null;
+  lastCommandType?: string | null;
+  lastCommandStatus?: BridgeCommandStatus | null;
+  lastCommandSummary?: string | null;
 };
 
 export type PnrDetectionResult = {

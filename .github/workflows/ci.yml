@@ -49,6 +49,13 @@ jobs:
       - name: Build frontend
         run: npm run build
 
+      - name: Typecheck, build & test Chrome Companion extension
+        run: |
+          npx tsc -p chrome-extension/tsconfig.json --noEmit
+          npm --prefix chrome-extension run build
+          npm --prefix chrome-extension test
+          npm --prefix chrome-extension run test:e2e
+
       - name: Check Rust formatting
         run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
 

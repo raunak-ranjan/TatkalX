@@ -10,7 +10,10 @@ use thiserror::Error;
 use crate::activity_log::{ActivityEntry, ActivityLevel};
 use crate::copilot::PnrRecord;
 use crate::journey::{validate_journey, Journey, JourneyError, Passenger, TravelClass};
-use crate::native_host::{FieldVerificationResult, NativeBridgeState, PendingBridgeCommand};
+use crate::native_host::{
+    BridgeCommandStatus, FieldVerificationResult, NativeBridgeState, PendingBridgeCommand,
+    BRIDGE_COMMAND_TTL_MS,
+};
 use crate::schedule::{ist_now, CalculationPrecision, ScheduleJob, ScheduleStatus};
 use crate::secure_store::{protect_string, unprotect_string, SecureStoreError};
 use crate::stations::{load_embedded_stations, search_in_memory, StationRecord};
@@ -83,9 +86,12 @@ pub struct BridgeStateUpdate<'a> {
     pub page_state: &'a str,
     pub event_type: &'a str,
     pub timestamp_ist: &'a str,
+    pub successful_sync_ist: Option<&'a str>,
     pub summary: Option<&'a str>,
     pub detected_pnr: Option<&'a str>,
     pub field_results: &'a [FieldVerificationResult],
+    pub command_id: Option<&'a str>,
+    pub command_status: Option<BridgeCommandStatus>,
 }
 
 #[derive(Clone)]
@@ -232,15 +238,27 @@ impl Storage {
                 page_state TEXT NOT NULL DEFAULT 'UnknownPage',
                 last_event_type TEXT,
                 last_event_ist TEXT,
+                last_successful_sync_ist TEXT,
                 last_summary TEXT,
                 detected_pnr TEXT,
-                field_results_json TEXT NOT NULL DEFAULT '[]'
+                field_results_json TEXT NOT NULL DEFAULT '[]',
+                last_command_id TEXT,
+                last_command_type TEXT,
+                last_command_status TEXT,
+                last_command_summary TEXT
             );
 
             CREATE TABLE IF NOT EXISTS bridge_command_queue (
                 command_id TEXT PRIMARY KEY,
+                journey_id TEXT NOT NULL DEFAULT '',
+                command_type TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'queued',
                 payload_json TEXT NOT NULL,
-                created_at_ms INTEGER NOT NULL
+                created_at_ms INTEGER NOT NULL,
+                expires_at_ms INTEGER NOT NULL DEFAULT 0,
+                updated_at_ist TEXT NOT NULL DEFAULT '',
+                result_summary TEXT,
+                field_results_json TEXT NOT NULL DEFAULT '[]'
             );
             ",
         )?;
@@ -312,6 +330,66 @@ impl Storage {
                 "ttl_minutes",
                 "ALTER TABLE train_routes_cache ADD COLUMN ttl_minutes INTEGER NOT NULL DEFAULT 1440",
             ),
+            (
+                "bridge_state",
+                "last_successful_sync_ist",
+                "ALTER TABLE bridge_state ADD COLUMN last_successful_sync_ist TEXT",
+            ),
+            (
+                "bridge_state",
+                "last_command_id",
+                "ALTER TABLE bridge_state ADD COLUMN last_command_id TEXT",
+            ),
+            (
+                "bridge_state",
+                "last_command_type",
+                "ALTER TABLE bridge_state ADD COLUMN last_command_type TEXT",
+            ),
+            (
+                "bridge_state",
+                "last_command_status",
+                "ALTER TABLE bridge_state ADD COLUMN last_command_status TEXT",
+            ),
+            (
+                "bridge_state",
+                "last_command_summary",
+                "ALTER TABLE bridge_state ADD COLUMN last_command_summary TEXT",
+            ),
+            (
+                "bridge_command_queue",
+                "journey_id",
+                "ALTER TABLE bridge_command_queue ADD COLUMN journey_id TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "bridge_command_queue",
+                "command_type",
+                "ALTER TABLE bridge_command_queue ADD COLUMN command_type TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "bridge_command_queue",
+                "status",
+                "ALTER TABLE bridge_command_queue ADD COLUMN status TEXT NOT NULL DEFAULT 'queued'",
+            ),
+            (
+                "bridge_command_queue",
+                "expires_at_ms",
+                "ALTER TABLE bridge_command_queue ADD COLUMN expires_at_ms INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "bridge_command_queue",
+                "updated_at_ist",
+                "ALTER TABLE bridge_command_queue ADD COLUMN updated_at_ist TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "bridge_command_queue",
+                "result_summary",
+                "ALTER TABLE bridge_command_queue ADD COLUMN result_summary TEXT",
+            ),
+            (
+                "bridge_command_queue",
+                "field_results_json",
+                "ALTER TABLE bridge_command_queue ADD COLUMN field_results_json TEXT NOT NULL DEFAULT '[]'",
+            ),
         ] {
             let exists: bool = tx
                 .prepare(&format!(
@@ -353,7 +431,7 @@ impl Storage {
             }
         }
 
-        tx.execute("PRAGMA user_version = 6", [])?;
+        tx.execute("PRAGMA user_version = 7", [])?;
         tx.commit()?;
         Ok(())
     }
@@ -1192,41 +1270,84 @@ impl Storage {
 
     pub fn update_bridge_state(&self, update: &BridgeStateUpdate<'_>) -> Result<(), StorageError> {
         let fields_json = serde_json::to_string(update.field_results)?;
+        let cmd_status_str = update.command_status.map(|s| s.as_str().to_string());
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
         conn.execute(
-            "INSERT INTO bridge_state (id, connected, page_state, last_event_type, last_event_ist, last_summary, detected_pnr, field_results_json)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO bridge_state (
+                id, connected, page_state, last_event_type, last_event_ist,
+                last_successful_sync_ist, last_summary, detected_pnr, field_results_json,
+                last_command_id, last_command_status, last_command_summary
+             )
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?6)
              ON CONFLICT(id) DO UPDATE SET
                 connected = excluded.connected,
                 page_state = excluded.page_state,
                 last_event_type = excluded.last_event_type,
                 last_event_ist = excluded.last_event_ist,
+                last_successful_sync_ist = COALESCE(excluded.last_successful_sync_ist, bridge_state.last_successful_sync_ist),
                 last_summary = excluded.last_summary,
                 detected_pnr = COALESCE(excluded.detected_pnr, bridge_state.detected_pnr),
-                field_results_json = excluded.field_results_json",
+                field_results_json = CASE
+                    WHEN excluded.field_results_json = '[]' THEN bridge_state.field_results_json
+                    ELSE excluded.field_results_json
+                END,
+                last_command_id = COALESCE(excluded.last_command_id, bridge_state.last_command_id),
+                last_command_status = COALESCE(excluded.last_command_status, bridge_state.last_command_status),
+                last_command_summary = CASE
+                    WHEN excluded.last_command_id IS NOT NULL THEN excluded.last_summary
+                    ELSE bridge_state.last_command_summary
+                END",
             params![
                 i32::from(update.connected),
                 update.page_state,
                 update.event_type,
                 update.timestamp_ist,
+                update.successful_sync_ist,
                 update.summary,
                 update.detected_pnr,
-                fields_json
+                fields_json,
+                update.command_id,
+                cmd_status_str
             ],
         )?;
         Ok(())
     }
 
     pub fn get_bridge_state(&self) -> Result<NativeBridgeState, StorageError> {
+        let now_ms = ist_now().timestamp_millis();
+        let _ = self.expire_stale_bridge_commands(now_ms);
+
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let pending_count: usize =
-            conn.query_row("SELECT COUNT(*) FROM bridge_command_queue", [], |r| {
-                r.get::<_, i64>(0)
-            })? as usize;
+        let pending_count: usize = conn.query_row(
+            "SELECT COUNT(*) FROM bridge_command_queue WHERE status IN ('queued', 'delivered', 'executing')",
+            [],
+            |r| r.get::<_, i64>(0),
+        )? as usize;
+
+        let latest_cmd = conn
+            .query_row(
+                "SELECT command_id, command_type, status, result_summary
+                 FROM bridge_command_queue ORDER BY created_at_ms DESC LIMIT 1",
+                [],
+                |r| {
+                    let cid: String = r.get(0)?;
+                    let ctype: String = r.get(1)?;
+                    let status_raw: String = r.get(2)?;
+                    let summary: Option<String> = r.get(3)?;
+                    Ok((
+                        cid,
+                        ctype,
+                        BridgeCommandStatus::from_db(&status_raw),
+                        summary,
+                    ))
+                },
+            )
+            .optional()?;
 
         let row_opt = conn
             .query_row(
-                "SELECT connected, page_state, last_event_type, last_event_ist, last_summary, detected_pnr, field_results_json
+                "SELECT connected, page_state, last_event_type, last_event_ist, last_successful_sync_ist,
+                        last_summary, detected_pnr, field_results_json, last_command_id, last_command_status, last_command_summary
                  FROM bridge_state WHERE id = 1",
                 [],
                 |r| {
@@ -1234,21 +1355,34 @@ impl Storage {
                     let page_state: String = r.get(1)?;
                     let last_event_type: Option<String> = r.get(2)?;
                     let last_event_ist: Option<String> = r.get(3)?;
-                    let last_summary: Option<String> = r.get(4)?;
-                    let detected_pnr: Option<String> = r.get(5)?;
-                    let fields_json: String = r.get(6)?;
+                    let last_successful_sync_ist: Option<String> = r.get(4)?;
+                    let last_summary: Option<String> = r.get(5)?;
+                    let detected_pnr: Option<String> = r.get(6)?;
+                    let fields_json: String = r.get(7)?;
+                    let state_cmd_id: Option<String> = r.get(8)?;
+                    let state_cmd_status: Option<String> = r.get(9)?;
+                    let state_cmd_summary: Option<String> = r.get(10)?;
                     Ok((
                         connected,
                         page_state,
                         last_event_type,
                         last_event_ist,
+                        last_successful_sync_ist,
                         last_summary,
                         detected_pnr,
                         fields_json,
+                        state_cmd_id,
+                        state_cmd_status,
+                        state_cmd_summary,
                     ))
                 },
             )
             .optional()?;
+
+        let (cmd_id, cmd_type, cmd_status, cmd_summary) = match latest_cmd {
+            Some((id, ctype, st, sum)) => (Some(id), Some(ctype), Some(st), sum),
+            None => (None, None, None, None),
+        };
 
         match row_opt {
             Some((
@@ -1256,9 +1390,13 @@ impl Storage {
                 page_state,
                 last_event_type,
                 last_event_ist,
+                last_successful_sync_ist,
                 last_summary,
                 detected_pnr,
                 fields_json,
+                state_cmd_id,
+                state_cmd_status,
+                state_cmd_summary,
             )) => {
                 let field_results: Vec<FieldVerificationResult> =
                     serde_json::from_str(&fields_json).unwrap_or_default();
@@ -1269,45 +1407,102 @@ impl Storage {
                     page_state,
                     last_event_type,
                     last_event_ist,
+                    last_successful_sync_ist,
                     last_summary,
                     detected_pnr,
                     field_results,
                     pending_command_count: pending_count,
+                    last_command_id: cmd_id.or(state_cmd_id),
+                    last_command_type: cmd_type,
+                    last_command_status: cmd_status.or_else(|| {
+                        state_cmd_status
+                            .as_deref()
+                            .map(BridgeCommandStatus::from_db)
+                    }),
+                    last_command_summary: cmd_summary.or(state_cmd_summary),
                 })
             }
             None => Ok(NativeBridgeState {
                 page_state: "UnknownPage".to_string(),
                 pending_command_count: pending_count,
+                last_command_id: cmd_id,
+                last_command_type: cmd_type,
+                last_command_status: cmd_status,
+                last_command_summary: cmd_summary,
                 ..NativeBridgeState::default()
             }),
         }
     }
 
     pub fn enqueue_bridge_command(&self, cmd: &PendingBridgeCommand) -> Result<(), StorageError> {
+        let now = ist_now();
+        let now_ms = now.timestamp_millis();
+        let _ = self.expire_stale_bridge_commands(now_ms);
+
+        let journey_id = cmd
+            .journey_prep
+            .as_ref()
+            .map(|j| j.journey_id.as_str())
+            .or_else(|| cmd.passenger_prep.as_ref().map(|p| p.journey_id.as_str()))
+            .unwrap_or("");
         let json = serde_json::to_string(cmd)?;
+
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let active_exists: bool = conn
+            .prepare(
+                "SELECT 1 FROM bridge_command_queue
+                 WHERE journey_id = ?1 AND command_type = ?2
+                   AND status IN ('queued', 'delivered', 'executing')
+                   AND expires_at_ms > ?3",
+            )?
+            .exists(params![journey_id, cmd.command_type, now_ms])?;
+
+        if active_exists {
+            return Err(StorageError::Backup(format!(
+                "A '{}' command for this journey is already active.",
+                cmd.command_type
+            )));
+        }
+
         conn.execute(
-            "INSERT INTO bridge_command_queue (command_id, payload_json, created_at_ms)
-             VALUES (?1, ?2, ?3)",
-            params![cmd.command_id, json, ist_now().timestamp_millis()],
+            "INSERT INTO bridge_command_queue (
+                command_id, journey_id, command_type, status, payload_json,
+                created_at_ms, expires_at_ms, updated_at_ist
+             ) VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7)",
+            params![
+                cmd.command_id,
+                journey_id,
+                cmd.command_type,
+                json,
+                now_ms,
+                now_ms + BRIDGE_COMMAND_TTL_MS,
+                now.to_rfc3339()
+            ],
         )?;
         Ok(())
     }
 
-    pub fn pop_next_bridge_command(&self) -> Result<Option<PendingBridgeCommand>, StorageError> {
+    pub fn claim_next_bridge_command(
+        &self,
+        now_ms: i64,
+    ) -> Result<Option<PendingBridgeCommand>, StorageError> {
+        let _ = self.expire_stale_bridge_commands(now_ms);
         let mut conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
         let tx = conn.transaction()?;
         let row_opt: Option<(String, String)> = tx
             .query_row(
-                "SELECT command_id, payload_json FROM bridge_command_queue ORDER BY created_at_ms ASC LIMIT 1",
-                [],
+                "SELECT command_id, payload_json FROM bridge_command_queue
+                 WHERE status = 'queued' AND expires_at_ms > ?1
+                 ORDER BY created_at_ms ASC LIMIT 1",
+                params![now_ms],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
         if let Some((id, json)) = row_opt {
             tx.execute(
-                "DELETE FROM bridge_command_queue WHERE command_id = ?1",
-                params![id],
+                "UPDATE bridge_command_queue SET status = 'delivered', updated_at_ist = ?2
+                 WHERE command_id = ?1",
+                params![id, ist_now().to_rfc3339()],
             )?;
             tx.commit()?;
             let cmd: PendingBridgeCommand = serde_json::from_str(&json)?;
@@ -1316,6 +1511,48 @@ impl Storage {
             tx.commit()?;
             Ok(None)
         }
+    }
+
+    pub fn update_bridge_command_status(
+        &self,
+        command_id: &str,
+        status: BridgeCommandStatus,
+        summary: Option<&str>,
+        field_results: &[FieldVerificationResult],
+        updated_at_ist: &str,
+    ) -> Result<(), StorageError> {
+        let fields_json = serde_json::to_string(field_results)?;
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        conn.execute(
+            "UPDATE bridge_command_queue
+             SET status = ?2,
+                 result_summary = COALESCE(?3, result_summary),
+                 field_results_json = CASE WHEN ?4 = '[]' THEN field_results_json ELSE ?4 END,
+                 updated_at_ist = ?5
+             WHERE command_id = ?1",
+            params![
+                command_id,
+                status.as_str(),
+                summary,
+                fields_json,
+                updated_at_ist
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn expire_stale_bridge_commands(&self, now_ms: i64) -> Result<usize, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let count = conn.execute(
+            "UPDATE bridge_command_queue
+             SET status = 'expired',
+                 result_summary = COALESCE(result_summary, 'Command expired before execution completed.'),
+                 updated_at_ist = ?2
+             WHERE status IN ('queued', 'delivered', 'executing')
+               AND expires_at_ms > 0 AND expires_at_ms <= ?1",
+            params![now_ms, ist_now().to_rfc3339()],
+        )?;
+        Ok(count)
     }
 }
 
@@ -1359,7 +1596,7 @@ pub fn validate_backup_file(path: &Path) -> Result<BackupMetadata, StorageError>
     }
 
     let schema_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if !(1..=6).contains(&schema_version) {
+    if !(1..=7).contains(&schema_version) {
         return Err(StorageError::Backup(format!(
             "Unsupported backup schema version: {schema_version}"
         )));
@@ -1869,7 +2106,7 @@ mod tests {
             let ver: i64 = conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .expect("user_version");
-            assert_eq!(ver, 6);
+            assert_eq!(ver, 7);
         }
 
         let _ = std::fs::remove_file(&db_path);
@@ -2043,7 +2280,7 @@ mod tests {
             let ver: i64 = conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .expect("user_version");
-            assert_eq!(ver, 6);
+            assert_eq!(ver, 7);
         }
 
         let _ = std::fs::remove_file(&db_path);

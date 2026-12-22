@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
-    "test": "node --test tests/extension.test.mjs"
+    "test": "node --test tests/extension.test.mjs",
+    "test:e2e": "node --test tests/playwright-irctc.test.mjs"
   }
 }
